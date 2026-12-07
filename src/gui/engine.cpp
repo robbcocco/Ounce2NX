@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -23,6 +24,7 @@
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -94,7 +96,13 @@ std::string exePath()
 #elif defined(__APPLE__)
     char buf[4096];
     uint32_t size = sizeof(buf);
-    return _NSGetExecutablePath(buf, &size) == 0 ? std::string(buf) : "";
+    if (_NSGetExecutablePath(buf, &size) != 0) {
+        return "";
+    }
+    // As /proc/self/exe gives it: no symbolic links, no "./".
+    std::error_code ec;
+    fs::path p = fs::canonical(fs::path(buf), ec);
+    return ec ? std::string(buf) : str(p);
 #else
     std::error_code ec;
     return str(fs::read_symlink("/proc/self/exe", ec));
@@ -456,7 +464,14 @@ std::string findRepo()
     std::vector<fs::path> starts;
     std::string exe = exePath();
     if (!exe.empty()) {
-        starts.push_back(u8(exe).parent_path());
+        fs::path dir = u8(exe).parent_path();
+#ifdef __APPLE__
+        // In an app bundle: the folder that holds X.app.
+        if (dir.filename() == "MacOS" && dir.parent_path().filename() == "Contents") {
+            dir = dir.parent_path().parent_path().parent_path();
+        }
+#endif
+        starts.push_back(dir);
     }
     std::error_code ec;
     starts.push_back(fs::current_path(ec));
@@ -478,7 +493,17 @@ std::string findRepo()
 std::string appDir()
 {
     std::string exe = exePath();
-    return exe.empty() ? "" : str(u8(exe).parent_path());
+    if (exe.empty()) {
+        return "";
+    }
+    fs::path dir = u8(exe).parent_path();
+#ifdef __APPLE__
+    // In an app bundle (X.app/Contents/MacOS) they are in Contents/Resources.
+    if (dir.filename() == "MacOS" && dir.parent_path().filename() == "Contents") {
+        dir = dir.parent_path() / "Resources";
+    }
+#endif
+    return str(dir);
 }
 
 std::vector<std::string> pythonCommand()
@@ -492,6 +517,51 @@ std::vector<std::string> pythonCommand()
     return {"python3"};
 #endif
 }
+
+#ifdef __APPLE__
+void adoptLoginPath()
+{
+    // Started from Finder or the Dock (launchd its parent), the app has
+    // launchd's PATH, /usr/bin:/bin:/usr/sbin:/sbin: none of Homebrew's
+    // tools, and python3 is Apple's stand-in. The login shell's PATH is the
+    // one a terminal has.
+    if (getppid() != 1) {
+        return;
+    }
+    std::string shell = env("SHELL");
+    if (shell.empty()) {
+        shell = "/bin/zsh";
+    }
+    const std::string mark = "@o2n-path@";
+    Process p;
+    std::string error;
+    // After a mark: login scripts may print too.
+    if (!p.start({shell, "-l", "-c", "printf '\\n" + mark + "%s\\n' \"$PATH\""}, {}, error)) {
+        return;
+    }
+    // A login script that waits for something must not hold the app.
+    std::atomic<bool> done{false};
+    std::thread guard([&] {
+        for (int i = 0; i < 50 && !done; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!done) {
+            p.stop();
+        }
+    });
+    std::string line, path;
+    while (p.readLine(line)) {
+        if (line.rfind(mark, 0) == 0) {
+            path = line.substr(mark.size());
+        }
+    }
+    done = true;
+    guard.join();
+    if (p.wait() == 0 && !path.empty()) {
+        setenv("PATH", path.c_str(), 1);
+    }
+}
+#endif
 
 // Commands run in `cwd`, never in the app's own folder: an AppImage's goes
 // away when the app closes, and a shader pack build goes on after it.

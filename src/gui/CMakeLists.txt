@@ -31,6 +31,15 @@ else()
     set(O2N_GUI_SYSTEM_SDL2_DEFAULT OFF)
 endif()
 option(O2N_GUI_SYSTEM_SDL2 "use the system's SDL2" ${O2N_GUI_SYSTEM_SDL2_DEFAULT})
+if(NOT O2N_GUI_SYSTEM_SDL2 AND NOT EXISTS "${BOREALIS_LIBRARY}/lib/extern/SDL/CMakeLists.txt")
+    message(FATAL_ERROR "No SDL2 in borealis: run ./scripts/build-gui.sh, or "
+        "git -C external/borealis submodule update --init --depth 1 library/lib/extern/SDL")
+endif()
+# macOS: an explicit oldest version. borealis links CoreWLAN (which its
+# desktop code uses) only when one is set.
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "oldest macOS")
+endif()
 
 set(PLATFORM_DESKTOP ON CACHE BOOL "desktop" FORCE)
 set(USE_SDL2 ON CACHE BOOL "using sdl2" FORCE)
@@ -59,7 +68,14 @@ add_subdirectory("${BOREALIS_LIBRARY}" borealis EXCLUDE_FROM_ALL)
 include("${O2N_ROOT}/src/borealis_notify/notification_manager.cmake")
 
 # --- resources next to the executable ---------------------------------------
-set(O2N_RES "${CMAKE_BINARY_DIR}/resources")
+# macOS: in the app bundle's Contents/Resources (engine.cpp appDir()), where
+# borealis changes to (SDL_GetBasePath()).
+if(APPLE)
+    set(O2N_APP_DIR "${CMAKE_BINARY_DIR}/Ounce2NX.app/Contents/Resources")
+else()
+    set(O2N_APP_DIR "${CMAKE_BINARY_DIR}")
+endif()
+set(O2N_RES "${O2N_APP_DIR}/resources")
 set(O2N_RES_STAMP "${CMAKE_BINARY_DIR}/resources.stamp")
 set(O2N_SETTINGS_SRC "${O2N_ROOT}/src/settings")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -85,7 +101,7 @@ add_custom_command(OUTPUT "${O2N_RES_STAMP}"
             ${O2N_LICENSE_TEXTS}
     COMMENT "Assembling the desktop app's resources")
 # The download helper: shipped with the app, never taken from a checkout.
-set(O2N_FETCH "${CMAKE_BINARY_DIR}/engine/o2n_fetch.py")
+set(O2N_FETCH "${O2N_APP_DIR}/engine/o2n_fetch.py")
 add_custom_command(OUTPUT "${O2N_FETCH}"
     COMMAND ${CMAKE_COMMAND} -E copy "${O2N_ROOT}/tools/engine/o2n_fetch.py" "${O2N_FETCH}"
     DEPENDS "${O2N_ROOT}/tools/engine/o2n_fetch.py"
@@ -127,4 +143,18 @@ endif()
 if(UNIX AND NOT APPLE)
     find_package(Threads REQUIRED)
     target_link_libraries(ounce2nx-gui PRIVATE Threads::Threads)
+endif()
+if(APPLE)
+    # An app bundle, build/gui/Ounce2NX.app. borealis changes to
+    # SDL_GetBasePath() at its start: a bundle's Contents/Resources, but for
+    # a bare executable a folder named Resources beside it if there is one
+    # (resources/, on a disk that ignores case).
+    set_target_properties(ounce2nx-gui PROPERTIES
+        MACOSX_BUNDLE ON
+        OUTPUT_NAME Ounce2NX
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"
+        MACOSX_BUNDLE_BUNDLE_NAME Ounce2NX
+        MACOSX_BUNDLE_BUNDLE_VERSION "${O2N_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${O2N_VERSION}"
+        MACOSX_BUNDLE_GUI_IDENTIFIER io.github.traumzip.ounce2nx)
 endif()

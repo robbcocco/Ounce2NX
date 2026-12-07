@@ -2,15 +2,35 @@
 
 ## Prerequisites
 
-- Linux x86-64.
+- Linux x86-64, or macOS 11 or newer ([macOS](#macos)).
 - [devkitPro](https://devkitpro.org/) at `/opt/devkitpro` with devkitA64,
-  libnx, deko3d, uam and switch-tools.
-- `make`, `git`, `patch`, `curl`, `sha256sum`, `python3` (with `venv`), a C
-  and C++ compiler, `cmake` and `ninja`.
-- For the shader tools: `meson`, `bison`, `flex`, Python's `mako` module and
-  the .NET 10 SDK.
-- For the desktop app: a C++17 compiler and SDL2 with its development files.
+  libnx, deko3d, uam, switch-tools and switch-glm (the settings app's UI
+  library uses glm).
+- `make`, `git`, `patch`, `curl`, `sha256sum` or `shasum`, `python3` (with
+  `venv`), a C and C++ compiler, `cmake` and `ninja`.
+- For the shader tools: `bison` 3 or newer, `flex`, the .NET 10 SDK, and
+  `meson` with Python's `mako` module. Where the system's meson cannot
+  import mako, `make shader-tools` installs both into a venv of its own
+  (`external/uam-venv`, `tools/shaders/uam/requirements.txt`).
+- For the desktop app: a C++17 compiler and, on Linux, SDL2 with its
+  development files (elsewhere the app is built with borealis's own SDL2).
 - For `make game`: your own console's keyset.
+
+## macOS
+
+With Xcode's command line tools (`xcode-select --install`),
+[Homebrew](https://brew.sh) and devkitPro's
+[installer](https://devkitpro.org/wiki/devkitPro_pacman#macOS):
+
+```bash
+brew install cmake ninja bison dotnet@10
+sudo dkp-pacman -S switch-dev deko3d uam switch-glm
+```
+
+macOS's own bison is too old for uam: `make shader-tools` puts Homebrew's
+first. `make gui` builds the app bundle `build/gui/Ounce2NX.app`. There are
+no prebuilt tools for macOS: build them in the checkout as below. Copies to
+the console go over FTP or a card reader (USB copies need Linux's gio).
 
 ## First setup
 
@@ -38,17 +58,18 @@ without it they stay off. Then edit `.env`:
 |---|---|
 | `make` | `build/o2n-game.nso` (the runtime) and `build/Ounce2NX.nro` (the settings app). The runtime's log names it by its build ID, so titles need building again only when its code changed |
 | `make shader-tools` | uam with Ounce2NX's patch, the shader translator and the extractor's Python, under `external/` |
-| `make gui` | the desktop app, `build/gui/ounce2nx-gui` |
+| `make gui` | the desktop app, `build/gui/ounce2nx-gui` (macOS: `build/gui/Ounce2NX.app`) |
 | `make game PROFILE=games/<folder>` | one game's title, `build/games/<Name>.nsp` |
 | `make check-cave` | checks that a profile's cave code (`games/*/asm`) matches its patch files |
 | `make check-public` | checks the tree for keys, game files and local paths |
 | `make clean` | removes build output |
 
-Downloads, all into `external/`: borealis and hacBrewPack at fixed commits,
-Mbed TLS 2.16.12, portable-file-dialogs and the IBM Plex fonts (checked
-against their hashes), the uam source, the translator's NuGet packages, and
-the Python packages in `tools/shaders/requirements.txt`. No game data, keys
-or firmware.
+Downloads, all into `external/`: borealis and hacBrewPack at fixed commits
+(outside Linux, borealis's SDL2 submodule too), Mbed TLS 2.16.12,
+portable-file-dialogs and the IBM Plex fonts (checked against their
+hashes), the uam source, the translator's NuGet packages, and the Python
+packages in `tools/shaders/requirements.txt` (and, where needed,
+`tools/shaders/uam/requirements.txt`). No game data, keys or firmware.
 
 ## Release builds
 

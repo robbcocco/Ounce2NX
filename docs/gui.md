@@ -1,7 +1,8 @@
 # The desktop app
 
 The desktop app takes a game from your dump to a title on the console and
-copies everything to the SD card. It runs on Linux, and on Windows in WSL2.
+copies everything to the SD card. It runs on Linux, on Windows in WSL2, and
+on macOS built from source.
 
 ## AppImage
 
@@ -20,7 +21,8 @@ On Windows it runs in WSL2 with Ubuntu. See the
 [README](../README.md#windows-wsl2) for the packages and memory settings.
 
 To run a build from source instead: `make gui`, then
-`build/gui/ounce2nx-gui` ([building.md](building.md)).
+`build/gui/ounce2nx-gui`, or `build/gui/Ounce2NX.app` on macOS
+([building.md](building.md)).
 
 ## The pages
 

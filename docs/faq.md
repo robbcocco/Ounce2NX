@@ -53,6 +53,12 @@ from the home screen as its own title.
 
 In WSL2 with Ubuntu: see the [README](../README.md#windows-wsl2).
 
+### Does it run on macOS?
+
+Built from source, on macOS 11 or newer: see
+[building.md](building.md#macos). Copies to the console go over FTP or a
+card reader.
+
 ### How do I report a problem?
 
 Turn on **Log detail** in the game's **Troubleshooting** settings, play

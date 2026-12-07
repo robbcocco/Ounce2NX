@@ -141,9 +141,6 @@ brls::Point logical(int x, int y)
 {
     // The same as borealis's mouse position.
     float sf = Application::getPlatform()->getVideoContext()->getScaleFactor();
-#ifdef __APPLE__
-    sf = 1.0f;
-#endif
     return { x * sf / Application::windowScale, y * sf / Application::windowScale };
 }
 

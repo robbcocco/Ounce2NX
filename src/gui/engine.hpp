@@ -62,13 +62,19 @@ void trustCheckout(const std::string& repo);
 std::string enginePath(const std::string& repo);
 // A checkout holding this app or the working directory, else empty.
 std::string findRepo();
-// The folder this app's executable is in (its resources are next to it).
+// The folder this app's resources are in: its executable's, or a macOS app
+// bundle's Contents/Resources.
 std::string appDir();
 // The app's download helper, engine/o2n_fetch.py next to the executable
 // (never taken from a checkout), or empty.
 std::string fetcherPath();
 // The command that starts Python, from the settings.
 std::vector<std::string> pythonCommand();
+#ifdef __APPLE__
+// Takes the login shell's PATH when started from Finder or the Dock, whose
+// PATH has none of the tools the engine looks for. Before any command runs.
+void adoptLoginPath();
+#endif
 
 // The version this app carries (the AppImage): share/ounce2nx/payload next
 // to its bin folder with payload.json, else empty. o2n_fetch.py bundled

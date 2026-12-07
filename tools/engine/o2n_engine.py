@@ -396,11 +396,11 @@ FIX = {
     },
     "devkitpro": {
         "linux": "devkitPro pacman: devkitpro.org/wiki/Getting_Started, then "
-                 "'sudo dkp-pacman -S switch-dev deko3d uam'",
+                 "'sudo dkp-pacman -S switch-dev deko3d uam switch-glm'",
         "windows": "The devkitPro installer from devkitpro.org/wiki/Getting_Started "
                    "(select Switch development)",
         "macos": "devkitPro pacman: devkitpro.org/wiki/Getting_Started, then "
-                 "'sudo dkp-pacman -S switch-dev deko3d uam'",
+                 "'sudo dkp-pacman -S switch-dev deko3d uam switch-glm'",
     },
     # Shown on Setup, beside the Build Ounce2NX itself group.
     "runtime": {
@@ -422,6 +422,8 @@ FIX = {
     "hacbrewpack": {
         "linux": "Part of a release's prebuilt tools; or run scripts/build-hacbrewpack.sh "
                  "(needs git, make and a C compiler)",
+        "macos": "Run scripts/build-hacbrewpack.sh (needs git, make and a C compiler: "
+                 "Xcode's command line tools)",
         "any": "Part of a release's prebuilt tools; or build hacBrewPack and set "
                "O2N_HACBREWPACK to it",
     },
@@ -430,12 +432,15 @@ FIX = {
     },
     "shader_tools": {
         "any": "Part of a release's prebuilt tools; or build them with 'make shader-tools' "
-               "(needs meson, a C++ compiler, Python's mako and the .NET 10 SDK)",
+               "(needs a C++ compiler, bison 3, flex, ninja, meson with Python's mako or "
+               "Python's venv, and the .NET 10 SDK)",
+        "macos": "Build them with 'make shader-tools' (needs Xcode's command line tools and "
+                 "'brew install ninja bison dotnet@10')",
     },
     "dotnet": {
         "linux": "The .NET 10 runtime: your package manager, or dot.net",
         "windows": "The .NET 10 runtime from dot.net",
-        "macos": "The .NET 10 runtime from dot.net",
+        "macos": "'brew install dotnet@10', or the .NET 10 runtime from dot.net",
     },
     "shader_python": {
         "any": "Set it up: a Python of its own with the packages in "

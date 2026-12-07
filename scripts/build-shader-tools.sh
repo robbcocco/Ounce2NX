@@ -49,11 +49,19 @@ need() {
 
 mkdir -p "$ROOT/external/bin"
 
+# SHA-256 sums: sha256sum, or shasum where there is none (macOS before 15).
+# Both print "<sum>  <file>".
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA256=(sha256sum)
+else
+    SHA256=(shasum -a 256)
+fi
+
 # A hash of the files a part is built from.
 stamp_of() {
     { echo "$UAM_COMMIT"; find "$@" -type f -not -path '*/bin/*' -not -path '*/obj/*' \
-          -not -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum | sed "s|$ROOT/||"; } |
-        sha256sum | cut -c1-16
+          -not -name '*.pyc' -print0 | sort -z | xargs -0 "${SHA256[@]}" | sed "s|$ROOT/||"; } |
+        "${SHA256[@]}" | cut -c1-16
 }
 stale() { # <output> <stamp file> <stamp>
     [ "$FORCE" = 1 ] || [ ! -e "$1" ] || [ "$(cat "$2" 2>/dev/null)" != "$3" ]
@@ -65,12 +73,34 @@ XLATE_STAMP="$(stamp_of "$ROOT/tools/shaders/xlate" "$ROOT/third_party/ryujinx-s
 # --- uam ---------------------------------------------------------------------
 if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP"; then
     need git "to fetch uam"
-    need meson "to build uam"
     need ninja "to build uam"
     need c++ "to build uam"
+    # uam's GLSL grammar needs bison 3; macOS's own is 2.3, and Homebrew's
+    # is not linked onto PATH.
+    if [ "$(uname -s)" = Darwin ] && command -v brew >/dev/null 2>&1; then
+        b="$(brew --prefix bison 2>/dev/null)/bin"
+        if [ -x "$b/bison" ]; then
+            PATH="$b:$PATH"
+        fi
+    fi
     need bison "to build uam"
+    [ "$(bison --version | sed -n '1s/.* \([0-9][0-9]*\)\..*/\1/p')" -ge 3 ] 2>/dev/null ||
+        fail "bison 3 or newer is required to build uam (found: $(bison --version | head -n 1))"
     need flex "to build uam"
-    python3 -c 'import mako' 2>/dev/null || fail "Python's mako module is required to build uam"
+    # uam's meson.build looks for mako with the Python meson runs on. Where
+    # that one has none (Homebrew's meson: its Python takes no pip
+    # installs), meson and mako come from a venv of their own.
+    MESON=meson
+    if ! { command -v meson >/dev/null 2>&1 && meson runpython -c 'import mako' >/dev/null 2>&1; }; then
+        UAM_VENV="$ROOT/external/uam-venv"
+        if ! "$UAM_VENV/bin/meson" runpython -c 'import mako' >/dev/null 2>&1; then
+            echo "shader-tools: meson and mako for uam's build in external/uam-venv"
+            python3 -m venv "$UAM_VENV" || fail "Python's venv is required to build uam"
+            "$UAM_VENV/bin/python3" -m pip install --quiet -r "$ROOT/tools/shaders/uam/requirements.txt" ||
+                fail "could not install meson and mako (tools/shaders/uam/requirements.txt)"
+        fi
+        MESON="$UAM_VENV/bin/meson"
+    fi
     if [ ! -d "$UAM_SRC/.git" ]; then
         echo "shader-tools: cloning uam into external/uam-src"
         git clone --quiet "$UAM_URL" "$UAM_SRC"
@@ -84,15 +114,16 @@ if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP"; then
     printf '#define O2N_UAM_ID "%s"\n' "$UAM_STAMP" > "$UAM_SRC/source/o2n_id.h"
     if [ ! -f "$UAM_SRC/build/build.ninja" ]; then
         # meson writes its errors to stdout: shown only when it fails.
-        if ! out="$(meson setup --buildtype=release "$UAM_SRC/build" "$UAM_SRC" 2>&1)"; then
+        if ! out="$("$MESON" setup --buildtype=release "$UAM_SRC/build" "$UAM_SRC" 2>&1)"; then
             echo "$out" >&2
             fail "meson could not set up uam's build"
         fi
     fi
     # The same binary from the same source at any time on this computer: a
     # shader pack build takes a uam of the same binary as the same, without
-    # looking at changes.json. GCC's __DATE__ and __TIME__ take this. (Other
-    # computers and compilers make other binaries of the same source.)
+    # looking at changes.json. __DATE__ and __TIME__ take this (GCC, and
+    # Clang from 16). (Other computers and compilers make other binaries of
+    # the same source.)
     SOURCE_DATE_EPOCH="$(git -C "$UAM_SRC" show -s --format=%ct HEAD)" ninja -C "$UAM_SRC/build"
     # The binary being replaced, by the hash shader pack builds keep it under
     # (o2n_shbuild.py file_hash) and the source it was built from: compile
@@ -135,7 +166,7 @@ if stale "$XLATE_OUT/o2n_xlate.dll" "$XLATE_OUT/.o2n-stamp" "$XLATE_STAMP"; then
     # Without the commit in the assembly's version: the same translator from
     # the same source at every commit (packs translate again for another).
     dotnet publish "$ROOT/tools/shaders/xlate/o2n_xlate.csproj" -c Release --nologo \
-        -o "$XLATE_OUT" --artifacts-path "$ROOT/external/xlate-build" "${sc[@]}" \
+        -o "$XLATE_OUT" --artifacts-path "$ROOT/external/xlate-build" ${sc[@]+"${sc[@]}"} \
         -nodeReuse:false -p:UseSharedCompilation=false \
         -p:IncludeSourceRevisionInInformationalVersion=false
     if [ "$XLATE_SC" = 1 ]; then

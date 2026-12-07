@@ -20,7 +20,7 @@ Other games are untested.
 - Your own dump of the game: its `exefs` and `romfs` folders, or a `.nup`
   file
 - Your console's keys (`prod.keys`)
-- A PC with Linux, or Windows with WSL2
+- A PC with Linux, Windows with WSL2, or a Mac (built from source)
 - A way to copy files to the SD card: an FTP app on the Switch, USB, or a
   card reader
 - ffmpeg, if you want to re-encode a game's movies
@@ -62,6 +62,13 @@ Run the AppImage in WSL2 with Ubuntu.
 - Keep your dump in the Linux file system, for example in your home folder.
   Reading from `/mnt/c` is slow.
 - USB copying is tested on Linux, not in WSL2.
+
+## macOS
+
+There is no prebuilt app for macOS yet: build it from source
+([docs/building.md](docs/building.md#macos)), then start
+`build/gui/Ounce2NX.app`. Copy to the console over FTP or with a card
+reader; USB copying needs Linux.
 
 ## Building from source
 
