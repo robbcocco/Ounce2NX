@@ -49,6 +49,7 @@ import re
 import shutil
 import ssl
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -104,6 +105,16 @@ def system_tag():
     else:
         osn = sys.platform
     m = platform.machine().lower()
+    # A Python for Intel Macs runs under Rosetta on Apple silicon and sees an
+    # x86_64 machine; the tools are for the machine itself.
+    if osn == "macos" and m == "x86_64":
+        try:
+            r = subprocess.run(["/usr/sbin/sysctl", "-n", "sysctl.proc_translated"],
+                               capture_output=True, text=True)
+            if r.stdout.strip() == "1":
+                m = "arm64"
+        except OSError:
+            pass
     arch = {"amd64": "x86_64", "x64": "x86_64", "aarch64": "arm64"}.get(m, m)
     return osn, arch
 

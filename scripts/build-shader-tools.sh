@@ -83,6 +83,11 @@ if stale "$UAM_BIN" "$UAM_BIN.stamp" "$UAM_STAMP"; then
             PATH="$b:$PATH"
         fi
     fi
+    # On macOS, the oldest system the shipped tools run on (the same as the
+    # translator's .NET 10); without it the compiler takes this computer's.
+    if [ "$(uname -s)" = Darwin ]; then
+        export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+    fi
     need bison "to build uam"
     [ "$(bison --version | sed -n '1s/.* \([0-9][0-9]*\)\..*/\1/p')" -ge 3 ] 2>/dev/null ||
         fail "bison 3 or newer is required to build uam (found: $(bison --version | head -n 1))"
@@ -151,14 +156,27 @@ if stale "$XLATE_OUT/o2n_xlate.dll" "$XLATE_OUT/.o2n-stamp" "$XLATE_STAMP"; then
     need dotnet "the .NET 10 SDK, to build the translator"
     sc=()
     if [ "$XLATE_SC" = 1 ]; then
-        case "$(uname -m)" in
-            x86_64) rid=linux-x64 ;;
-            aarch64) rid=linux-arm64 ;;
-            *) fail "no .NET runtime for $(uname -m)" ;;
+        case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64) rid=linux-x64 ;;
+            Linux-aarch64) rid=linux-arm64 ;;
+            Darwin-arm64) rid=osx-arm64 ;;
+            Darwin-x86_64) rid=osx-x64 ;;
+            *) fail "no .NET runtime for $(uname -s) $(uname -m)" ;;
         esac
         # No ICU on the user's system needed: the translator formats no text
         # by culture.
         sc=(-r "$rid" --self-contained true -p:InvariantGlobalization=true)
+        # On macOS the runtime is Microsoft's own, from NuGet: the packs
+        # Homebrew's .NET carries are its own build, which links Homebrew's
+        # libraries (brotli) by their paths there. No packs folder of the SDK
+        # is looked in, so every pack comes from NuGet; the SDK's own still
+        # tells restore which packages the framework holds.
+        if [ "$(uname -s)" = Darwin ]; then
+            packs="$(dotnet msbuild "$ROOT/tools/shaders/xlate/o2n_xlate.csproj" -nologo \
+                -getProperty:NetCoreTargetingPackRoot)"
+            sc+=(-p:NetCoreTargetingPackRoot="$ROOT/external/xlate-build/no-packs"
+                 -p:PrunePackageTargetingPackRoots="$packs")
+        fi
     fi
     # One kind at a time: a self-contained build leaves the runtime's files.
     rm -rf "${XLATE_OUT:?}"
@@ -173,16 +191,29 @@ if stale "$XLATE_OUT/o2n_xlate.dll" "$XLATE_OUT/.o2n-stamp" "$XLATE_STAMP"; then
         # The runtime's LTTng trace provider links liblttng-ust, which few
         # systems have; .NET runs without it.
         rm -f "$XLATE_OUT/libcoreclrtraceptprovider.so"
-        dn="$(dirname "$(readlink -f "$(command -v dotnet)")")"
         mkdir -p "$XLATE_OUT/licenses"
-        for f in LICENSE.txt ThirdPartyNotices.txt; do
-            src=""
-            for d in "$dn" /usr/share/licenses/dotnet-runtime; do
-                if [ -f "$d/$f" ]; then src="$d/$f"; break; fi
+        if [ "$(uname -s)" = Darwin ]; then
+            # The texts of the runtime pack it came from (NuGet's folder).
+            ver="$(sed -n 's|.*"runtimepack\.Microsoft\.NETCore\.App\.Runtime\.[^/"]*/\([^"]*\)".*|\1|p' \
+                "$XLATE_OUT/o2n_xlate.deps.json" | head -n 1)"
+            nuget="$(dotnet nuget locals global-packages --list | sed 's/^global-packages: //')"
+            pack="${nuget%/}/microsoft.netcore.app.runtime.$rid/$ver"
+            for f in LICENSE.TXT:LICENSE.txt THIRD-PARTY-NOTICES.TXT:ThirdPartyNotices.txt; do
+                [ -f "$pack/${f%%:*}" ] ||
+                    fail "no ${f%%:*} of the .NET runtime in $pack: its licence goes with it"
+                cp "$pack/${f%%:*}" "$XLATE_OUT/licenses/dotnet-${f#*:}"
             done
-            [ -n "$src" ] || fail "no $f of the .NET runtime: its licence goes with it"
-            cp "$src" "$XLATE_OUT/licenses/dotnet-$f"
-        done
+        else
+            dn="$(dirname "$(readlink -f "$(command -v dotnet)")")"
+            for f in LICENSE.txt ThirdPartyNotices.txt; do
+                src=""
+                for d in "$dn" /usr/share/licenses/dotnet-runtime; do
+                    if [ -f "$d/$f" ]; then src="$d/$f"; break; fi
+                done
+                [ -n "$src" ] || fail "no $f of the .NET runtime: its licence goes with it"
+                cp "$src" "$XLATE_OUT/licenses/dotnet-$f"
+            done
+        fi
     fi
     echo "$XLATE_STAMP" > "$XLATE_OUT/.o2n-stamp"
     echo "shader-tools: built $XLATE_OUT/o2n_xlate.dll"
