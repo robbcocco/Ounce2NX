@@ -47,6 +47,7 @@ import os
 import platform
 import re
 import shutil
+import ssl
 import stat
 import sys
 import tempfile
@@ -138,6 +139,16 @@ def request(url, accept="application/vnd.github+json"):
                           "with a clone instead.")
         raise Failure("http_error", "GitHub answered %d for %s." % (e.code, url.split("?")[0]))
     except urllib.error.URLError as e:
+        if isinstance(e.reason, ssl.SSLCertVerificationError):
+            # Not the network: this Python cannot check GitHub's certificate,
+            # mostly a python.org Python on macOS whose certificates were never
+            # installed.
+            fix = ("Run 'Install Certificates.command' in the Python folder of Applications "
+                   "(python.org's Python), or use Homebrew's python3."
+                   if sys.platform == "darwin" else
+                   "Install the system's CA certificates (the ca-certificates package).")
+            raise Failure("certificates", "GitHub's certificate could not be checked (%s)." %
+                          e.reason.verify_message, fix)
         raise Failure("network", "GitHub could not be reached (%s)." % e.reason,
                       "Check the network connection.")
     except OSError as e:

@@ -24,6 +24,7 @@ import os
 import posixpath
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from ftplib import FTP, error_perm, error_temp
@@ -65,6 +66,28 @@ def sample_offsets(size):
     return [(k * step, SAMPLE) for k in range(8)]
 
 
+def mac_litter(name):
+    """Whether a name is one macOS writes beside the files of a FAT or exFAT
+    drive: .DS_Store (Finder's view settings) or ._<name> (the AppleDouble
+    file holding <name>'s extended attributes)."""
+    return name == ".DS_Store" or name.startswith("._")
+
+
+def drop_apple_double(path):
+    """Deletes the ._<name> file beside path on macOS. macOS marks every file
+    and folder a process makes (com.apple.provenance), and FAT and exFAT keep
+    such marks in that file; on the console it is a stray entry (an NSP
+    installer, hbmenu). Once the file is written it stays away: reading it
+    makes none."""
+    if sys.platform != "darwin":
+        return
+    d, n = os.path.split(path)
+    try:
+        os.remove(os.path.join(d, "._" + n))
+    except OSError:
+        pass
+
+
 def copy_range(src, base, size, dst, progress=None):
     """size bytes of the file src from base into a new file dst."""
     with open(src, "rb") as f, open(dst, "wb") as o:
@@ -79,7 +102,17 @@ def copy_range(src, base, size, dst, progress=None):
             if progress:
                 progress(len(b))
         o.flush()
-        os.fsync(o.fileno())
+        if sys.platform == "darwin":
+            # macOS fsync leaves the data in the drive's cache; a card pulled
+            # out right after the copy could lose it. F_FULLFSYNC writes it
+            # through (some drives refuse it: fsync then).
+            import fcntl
+            try:
+                fcntl.fcntl(o.fileno(), fcntl.F_FULLFSYNC)
+            except OSError:
+                os.fsync(o.fileno())
+        else:
+            os.fsync(o.fileno())
 
 
 class Progress:
@@ -412,8 +445,10 @@ class LocalCard(Card):
         return os.path.join(self.root, *path.strip("/").split("/"))
 
     def list(self, path):
+        # Without what macOS leaves on a card it writes to (.DS_Store, ._name
+        # AppleDouble files); nothing of Ounce2NX or the console is named so.
         try:
-            return sorted(os.listdir(self.at(path)))
+            return sorted(n for n in os.listdir(self.at(path)) if not mac_litter(n))
         except OSError:
             return []
 
@@ -440,17 +475,34 @@ class LocalCard(Card):
         return os.path.isdir(p) and not os.path.islink(p)
 
     def rmdir(self, path):
+        # A folder empty by list() may still hold macOS's files: they go with it.
+        p = self.at(owned(path))
         try:
-            os.rmdir(self.at(owned(path)))
+            names = os.listdir(p)
+            if all(mac_litter(n) for n in names):
+                for n in names:
+                    os.remove(os.path.join(p, n))
+            os.rmdir(p)
             return True
         except OSError:
             return False
 
     def mkdirs(self, path):
-        os.makedirs(self.at(owned(path)), exist_ok=True)
+        p = self.at(owned(path))
+        made = []
+        while not os.path.isdir(p):
+            made.append(p)
+            up = os.path.dirname(p)
+            if up == p:
+                break
+            p = up
+        os.makedirs(self.at(path), exist_ok=True)
+        for d in made:
+            drop_apple_double(d)
 
     def rename(self, src, dst):
         os.replace(self.at(owned(src)), self.at(owned(dst)))
+        drop_apple_double(self.at(dst))  # renamed along with the file
 
     def holds(self, local, base, size, path, full):
         ranges = [(0, size)] if full else sample_offsets(size)
@@ -460,6 +512,7 @@ class LocalCard(Card):
 
     def send(self, local, base, size, part, progress):
         copy_range(local, base, size, self.at(owned(part)), progress)
+        drop_apple_double(self.at(part))
         return 0
 
 

@@ -378,8 +378,7 @@ def total_memory():
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
                 return m.total
         elif sys.platform == "darwin":
-            r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True)
-            return int(r.stdout.strip())
+            return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError, AttributeError):
         pass
     return None
@@ -2130,11 +2129,17 @@ def file_sum(path):
     return digest
 
 
+def is_module(name):
+    """A module the runtime saved: <build ID>.nro. ._<name> is the AppleDouble
+    file macOS writes beside it on a FAT or exFAT drive, on any system."""
+    return name.endswith(".nro") and not name.startswith("._")
+
+
 def code_stamp(exefs, mdir):
     """What a pack is made from, by content: the dump's code and the modules
     in `mdir`, wherever they are (a moved or extracted copy is the same)."""
     mods = sorted([n, file_sum(os.path.join(mdir, n))]
-                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if n.endswith(".nro"))
+                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if is_module(n))
     return {"main": file_sum(os.path.join(exefs, "main")),
             "npdm": file_sum(os.path.join(exefs, "main.npdm")), "modules": mods}
 
@@ -2150,7 +2155,7 @@ def place_stamp(info):
     dates."""
     exefs, _, mdir = dump_paths(info)
     mods = sorted([n] + (file_stamp(os.path.join(mdir, n)) or [])
-                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if n.endswith(".nro"))
+                  for n in (os.listdir(mdir) if os.path.isdir(mdir) else []) if is_module(n))
     return {"exefs": exefs, "main": file_stamp(os.path.join(exefs, "main")),
             "npdm": file_stamp(os.path.join(exefs, "main.npdm")), "modules": mods}
 
@@ -2193,7 +2198,7 @@ def carry_modules(old, new):
     ndir = os.path.join(os.path.dirname(new), "modules")
     if old == new or odir == ndir or not os.path.isdir(odir):
         return
-    names = sorted(n for n in os.listdir(odir) if n.endswith(".nro"))
+    names = sorted(n for n in os.listdir(odir) if is_module(n))
     missing = [n for n in names if not os.path.exists(os.path.join(ndir, n))]
     if not missing:
         return
@@ -2227,7 +2232,7 @@ def file_hash(path):
 
 def have_modules(info):
     _, _, mdir = dump_paths(info)
-    return os.path.isdir(mdir) and any(n.endswith(".nro") for n in os.listdir(mdir))
+    return os.path.isdir(mdir) and any(is_module(n) for n in os.listdir(mdir))
 
 
 def uam_changed(folder, built):
@@ -2704,6 +2709,18 @@ def cmd_job_run(args):
     lock = JobLock(d)
     if not lock.acquire():
         raise Failure("running", "The shader pack is being built already.")
+    awake = None
+    if sys.platform == "darwin":
+        # A build takes hours; a Mac left alone would sleep and stop it.
+        # caffeinate holds the system awake while this process lives (-w),
+        # and it is a child of this process, not the job's command itself:
+        # job-stop signals this process's group.
+        try:
+            awake = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
     try:
         log = os.path.join(d, JOB_LOG)
         write_job(folder, id=run_id, kind="shaders", state="running", pid=os.getpid(),
@@ -2790,6 +2807,9 @@ def cmd_job_run(args):
         raise
     finally:
         lock.release()
+        if awake:
+            awake.terminate()
+            awake.wait()
 
 
 def cmd_job_status(args):
@@ -3397,7 +3417,7 @@ def cmd_pull(args, via):
                    "ran and none appear: turn on the log in the settings app "
                    "(Troubleshooting), start the game again, then fetch the logs on the "
                    "Console page.")
-            if not any(n.endswith(".nro") for n in card.list(src)):
+            if not any(is_module(n) for n in card.list(src)):
                 raise Failure("no_modules_yet",
                               "The console has saved no modules for this game yet.", fix)
             count = sd.pull_modules(card, d)

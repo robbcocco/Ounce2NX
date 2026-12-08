@@ -648,6 +648,12 @@ def scan_one(path, label, found):
 MODULE_DIR = "modules"  # include/o2n/config.h O2N_MODULE_DIR
 
 
+def mac_litter(name):
+    """Whether a name is one macOS writes beside the files of a FAT or exFAT
+    drive: .DS_Store or ._<name> (AppleDouble; scripts/o2n_card.py has the same)."""
+    return name == ".DS_Store" or name.startswith("._")
+
+
 def saved_modules(beside, given):
     """The .nro files of the modules folder next to a folder of the dump
     (its exefs or romfs) that are not given already (the same file by path).
@@ -656,8 +662,10 @@ def saved_modules(beside, given):
     if not os.path.isdir(d):
         return []
     have = {os.path.realpath(n) for n in given}
+    # A module's name is its build ID: a ._ name is macOS's, on any system.
     found = [os.path.join(d, n) for n in sorted(os.listdir(d))
-             if n.endswith(".nro") and os.path.realpath(os.path.join(d, n)) not in have]
+             if n.endswith(".nro") and not mac_litter(n) and
+             os.path.realpath(os.path.join(d, n)) not in have]
     if found:
         print("o2n_shextract: %d module(s) from %s" % (len(found), d), flush=True)
     return found
@@ -680,8 +688,15 @@ def main():
     if not os.path.isfile(main_nso):
         sys.exit("o2n_shextract: no main in %s" % exefs)
     nros += saved_modules(exefs, nros)
-    files = sorted((os.path.join(dp, f), "/" + os.path.relpath(os.path.join(dp, f), romfs))
-                   for dp, _, fs in os.walk(romfs) for f in fs)
+    files = []
+    for dp, _, fs in os.walk(romfs):
+        if sys.platform == "darwin":
+            # What macOS leaves in a dump on a FAT or exFAT drive is not the
+            # game's; other systems do not write it.
+            fs = [f for f in fs if not mac_litter(f)]
+        files += [(os.path.join(dp, f), "/" + os.path.relpath(os.path.join(dp, f), romfs))
+                  for f in fs]
+    files.sort()
     # The indexes of LINKDATA archives are read with their archive.
     indexes = {linkdata_index(p) for p, _ in files} - {None}
     jobs = [(main_nso, "main", None, 0)]
