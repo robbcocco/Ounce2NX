@@ -286,8 +286,17 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
     }
     args.push_back(nullptr);
 
+    // Commands start from several threads at once: a pipe end open in this
+    // process while another command starts must not go to that one too (its
+    // command would hold this one's output open until it ends). Linux
+    // makes the pipe close-on-exec; macOS has no pipe2, and closes
+    // everything but 0, 1 and 2 in the child instead (below).
     int fds[2];
+#ifdef __APPLE__
     if (pipe(fds) != 0) {
+#else
+    if (pipe2(fds, O_CLOEXEC) != 0) {
+#endif
         error = std::string("no pipe: ") + std::strerror(errno);
         return false;
     }
@@ -312,7 +321,11 @@ bool Process::start(const std::vector<std::string>& argv, const EnvList& env, st
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
     // Its own process group, so stop() reaches what it starts.
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    short flags = POSIX_SPAWN_SETPGROUP;
+#ifdef __APPLE__
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    posix_spawnattr_setflags(&attr, flags);
     posix_spawnattr_setpgroup(&attr, 0);
     pid_t child = -1;
     int rc = posix_spawnp(&child, args[0], &fa, &attr, args.data(), envp.data());
