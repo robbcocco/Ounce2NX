@@ -285,7 +285,9 @@ std::string dataDir()
     std::string local = env("LOCALAPPDATA");
     base = (local.empty() ? u8(env("USERPROFILE")) : u8(local)) / "Ounce2NX";
 #elif defined(__APPLE__)
-    base = u8(env("HOME")) / "Library" / "Application Support" / "Ounce2NX";
+    // Not Application Support: its checkouts are built with make (Build
+    // Ounce2NX), which cannot take a path with a space.
+    base = u8(env("HOME")) / "Library" / "Ounce2NX";
 #else
     std::string xdg = env("XDG_DATA_HOME");
     base = (xdg.empty() ? u8(env("HOME")) / ".local" / "share" : u8(xdg)) / "ounce2nx";
@@ -681,7 +683,12 @@ std::string payloadDir()
     if (dir.empty()) {
         return "";
     }
+#ifdef __APPLE__
+    // The macOS app's: Contents/Resources/payload (appDir()).
+    fs::path p = u8(dir) / "payload";
+#else
     fs::path p = u8(dir).parent_path() / "share" / "ounce2nx" / "payload";
+#endif
     std::error_code ec;
     return fs::is_regular_file(p / "payload.json", ec) ? str(p) : "";
 }

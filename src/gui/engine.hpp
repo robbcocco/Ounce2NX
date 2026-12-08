@@ -76,9 +76,10 @@ std::vector<std::string> pythonCommand();
 void adoptLoginPath();
 #endif
 
-// The version this app carries (the AppImage): share/ounce2nx/payload next
-// to its bin folder with payload.json, else empty. o2n_fetch.py bundled
-// installs it; nothing runs from it after that.
+// The version this app carries (the AppImage, the macOS app): payload.json
+// in share/ounce2nx/payload next to its bin folder (macOS: in
+// Contents/Resources/payload), else empty. o2n_fetch.py bundled installs
+// it; nothing runs from it after that.
 std::string payloadDir();
 // Its commit, or empty.
 std::string payloadCommit();

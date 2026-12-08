@@ -2,7 +2,7 @@
 
 The desktop app takes a game from your dump to a title on the console and
 copies everything to the SD card. It runs on Linux, on Windows in WSL2, and
-on macOS built from source.
+on macOS.
 
 ## AppImage
 
@@ -19,6 +19,18 @@ paths are typed).
 
 On Windows it runs in WSL2 with Ubuntu. See the
 [README](../README.md#windows-wsl2) for the packages and memory settings.
+
+## macOS app
+
+`Ounce2NX-macos-arm64.zip` holds `Ounce2NX.app` for Apple silicon, macOS 12
+or newer. Like the AppImage it carries its own version, the prebuilt tools
+and a Python, and installs them at its first start, into
+`~/Library/Ounce2NX/` (a path without a space: **Build Ounce2NX** runs
+make there). It is signed ad hoc, not by a
+registered developer, so macOS refuses it once: allow it in System
+Settings, **Privacy & Security**, **Open Anyway**. Optional: `ffmpeg`
+(movies), for example from Homebrew: started from Finder, the app takes the
+PATH of your login shell.
 
 To run a build from source instead: `make gui`, then
 `build/gui/ounce2nx-gui`, or `build/gui/Ounce2NX.app` on macOS
@@ -83,14 +95,16 @@ After copying, install `sdmc:/switch/ounce2nx/install/<Name>.nsp` with an
 NSP installer. A title with a new icon or name may keep the old one on the
 home screen until the icon cache is emptied (the settings app, **System**).
 
-The app's settings are kept in `~/.config/ounce2nx/desktop.ini`.
+The app's settings are kept in `~/.config/ounce2nx/desktop.ini`
+(`~/Library/Application Support/Ounce2NX/desktop.ini` on macOS).
 
 ## Prebuilt tools
 
-A release carries the AppImage and the prebuilt tools it contains: the
-runtime, the settings app, hacBrewPack, npdmtool, nacptool, uam and the
-shader translator with its own .NET runtime. The release workflow
-(`.github/workflows/release.yml`) builds them on Ubuntu 22.04 and tests the
-AppImage there and on Debian, Fedora and Arch Linux. It runs for a pushed
-`v*` tag (a draft release) and by hand. See
+A release carries the AppImage, the macOS app and the prebuilt tools they
+contain: the runtime, the settings app, hacBrewPack, npdmtool, nacptool,
+uam and the shader translator with its own .NET runtime. The release
+workflow (`.github/workflows/release.yml`) builds the Linux ones on Ubuntu
+22.04 and tests the AppImage there and on Debian, Fedora and Arch Linux,
+and builds and tests the macOS ones on GitHub's macOS runners. It runs for a
+pushed `v*` tag (a draft release) and by hand. See
 [building.md](building.md#release-builds).

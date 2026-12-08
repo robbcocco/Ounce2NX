@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Linux x86-64, or macOS 11 or newer ([macOS](#macos)).
+- Linux x86-64, or macOS 12 or newer ([macOS](#macos)).
 - [devkitPro](https://devkitpro.org/) at `/opt/devkitpro` with devkitA64,
   libnx, deko3d, uam, switch-tools and switch-glm (the settings app's UI
   library uses glm).
@@ -91,10 +91,25 @@ versions are refused. The release workflow does this on GitHub Actions
 ([gui.md](gui.md#prebuilt-tools)). For a local test on a newer system, add
 `--allow-libs` to `build-toolkit.py` and `build-appimage.sh`.
 
+On macOS the same `make`, `make shader-tools` and `build-toolkit.py` lines
+make `dist/ounce2nx-toolkit-macos-arm64.zip` (`macos-x86_64` on an Intel
+Mac), then `scripts/build-macapp.sh` makes the app,
+`dist/Ounce2NX-macos-arm64.zip` (Apple silicon only so far), and
+`scripts/test-macapp.sh dist/Ounce2NX-macos-arm64.zip` checks it with no
+tools on the PATH. Its tools must run on macOS 12.0 (the oldest
+.NET 10 runs on) and link only the system's libraries: `build-toolkit.py`
+refuses anything else (`otool`). `build-hacbrewpack.sh` and
+`build-shader-tools.sh` build for macOS 12.0, and the translator takes
+Microsoft's .NET runtime from NuGet, not the one Homebrew's .NET carries
+(it links Homebrew's libraries). A hacBrewPack or uam built before these
+settings must be built again: delete `external/bin/hacbrewpack.commit`, or
+`external/uam-src/build` and run `build-shader-tools.sh --uam-only --force`.
+
 Release builds need a git checkout (a clone, not a downloaded archive):
-the toolkit and the AppImage are made for the commit checked out. Without
-a GitHub `origin` remote, set `O2N_APPIMAGE_REPO=<owner>/<repo>` first: the
-AppImage records it as the repository its source comes from.
+the toolkit, the AppImage and the macOS app are made for the commit checked
+out. Without a GitHub `origin` remote, set `O2N_APPIMAGE_REPO=<owner>/<repo>`
+first: the AppImage and the macOS app record it as the repository their
+source comes from.
 
 ## Troubleshooting
 

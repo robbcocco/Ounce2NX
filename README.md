@@ -65,10 +65,16 @@ Run the AppImage in WSL2 with Ubuntu.
 
 ## macOS
 
-There is no prebuilt app for macOS yet: build it from source
-([docs/building.md](docs/building.md#macos)), then start
-`build/gui/Ounce2NX.app`. Copy to the console over FTP or with a card
-reader; USB copying needs Linux.
+Download `Ounce2NX-macos-arm64.zip` from [Releases](../../releases) (Apple
+silicon, macOS 12 or newer), unzip it and move `Ounce2NX.app` to
+Applications. The app is not signed by a registered developer: macOS
+refuses it at its first start; allow it in System Settings, **Privacy &
+Security**, **Open Anyway**. Then follow the steps above.
+
+- Movie re-encoding needs ffmpeg: `brew install ffmpeg`
+- Copy to the console over FTP or with a card reader; USB copying needs
+  Linux.
+- To build it from source instead: [docs/building.md](docs/building.md#macos).
 
 ## Building from source
 

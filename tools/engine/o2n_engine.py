@@ -1372,6 +1372,9 @@ def cmd_build_app(args):
     if os.name == "nt":
         raise Failure("not_supported", "The app builds Ounce2NX from source on Linux and macOS "
                       "only.", "Build it by hand (docs/building.md).")
+    if re.search(r"\s", REPO):
+        raise Failure("space_in_path", "make cannot build in a folder whose path has a space: "
+                      "%s." % REPO, "Move the checkout to a folder without one.")
     checks = {c["id"]: c for c in doctor_checks()}
     missing = [checks[i]["title"] for i in ("devkitpro", "make", "cmake", "ninja")
                if checks.get(i, {}).get("status") != "ok"]

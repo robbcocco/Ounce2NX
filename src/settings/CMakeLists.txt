@@ -32,7 +32,7 @@ else()
     # macOS: an explicit oldest version. borealis links CoreWLAN (which its
     # desktop code uses) only when one is set.
     if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
-        set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "oldest macOS")
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "oldest macOS")
     endif()
 endif()
 set(USE_SYSTEM_FMT OFF CACHE BOOL "")

@@ -35,10 +35,11 @@ if(NOT O2N_GUI_SYSTEM_SDL2 AND NOT EXISTS "${BOREALIS_LIBRARY}/lib/extern/SDL/CM
     message(FATAL_ERROR "No SDL2 in borealis: run ./scripts/build-gui.sh, or "
         "git -C external/borealis submodule update --init --depth 1 library/lib/extern/SDL")
 endif()
-# macOS: an explicit oldest version. borealis links CoreWLAN (which its
-# desktop code uses) only when one is set.
+# macOS: an explicit oldest version, the one the prebuilt tools need (.NET
+# 10). borealis links CoreWLAN (which its desktop code uses) only when one
+# is set.
 if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin")
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "oldest macOS")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "oldest macOS")
 endif()
 
 set(PLATFORM_DESKTOP ON CACHE BOOL "desktop" FORCE)
@@ -106,7 +107,34 @@ add_custom_command(OUTPUT "${O2N_FETCH}"
     COMMAND ${CMAKE_COMMAND} -E copy "${O2N_ROOT}/tools/engine/o2n_fetch.py" "${O2N_FETCH}"
     DEPENDS "${O2N_ROOT}/tools/engine/o2n_fetch.py"
     COMMENT "Copying the download helper")
-add_custom_target(o2n_gui_resources DEPENDS "${O2N_RES_STAMP}" "${O2N_FETCH}")
+set(O2N_GUI_RESOURCE_FILES "${O2N_RES_STAMP}" "${O2N_FETCH}")
+if(APPLE)
+    # The app's icon (Contents/Resources/Ounce2NX.icns), from the settings
+    # app's 256-pixel one with macOS's own sips and iconutil.
+    set(O2N_ICONSET "${CMAKE_BINARY_DIR}/Ounce2NX.iconset")
+    set(O2N_ICNS "${O2N_APP_DIR}/Ounce2NX.icns")
+    set(O2N_ICON_STEPS)
+    foreach(size 16 32 128 256)
+        math(EXPR double "${size} * 2")
+        list(APPEND O2N_ICON_STEPS
+            COMMAND sips -s format png -z ${size} ${size} "${O2N_SETTINGS_SRC}/icon.jpg"
+                    --out "${O2N_ICONSET}/icon_${size}x${size}.png" >/dev/null)
+        if(double LESS_EQUAL 256)
+            list(APPEND O2N_ICON_STEPS
+                COMMAND sips -s format png -z ${double} ${double} "${O2N_SETTINGS_SRC}/icon.jpg"
+                        --out "${O2N_ICONSET}/icon_${size}x${size}@2x.png" >/dev/null)
+        endif()
+    endforeach()
+    add_custom_command(OUTPUT "${O2N_ICNS}"
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${O2N_ICONSET}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${O2N_ICONSET}" "${O2N_APP_DIR}"
+        ${O2N_ICON_STEPS}
+        COMMAND iconutil -c icns -o "${O2N_ICNS}" "${O2N_ICONSET}"
+        DEPENDS "${O2N_SETTINGS_SRC}/icon.jpg"
+        COMMENT "Making the app's icon")
+    list(APPEND O2N_GUI_RESOURCE_FILES "${O2N_ICNS}")
+endif()
+add_custom_target(o2n_gui_resources DEPENDS ${O2N_GUI_RESOURCE_FILES})
 
 # --- the app ----------------------------------------------------------------
 add_executable(ounce2nx-gui
@@ -156,5 +184,6 @@ if(APPLE)
         MACOSX_BUNDLE_BUNDLE_NAME Ounce2NX
         MACOSX_BUNDLE_BUNDLE_VERSION "${O2N_VERSION}"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${O2N_VERSION}"
-        MACOSX_BUNDLE_GUI_IDENTIFIER io.github.traumzip.ounce2nx)
+        MACOSX_BUNDLE_GUI_IDENTIFIER io.github.traumzip.ounce2nx
+        MACOSX_BUNDLE_ICON_FILE Ounce2NX.icns)
 endif()

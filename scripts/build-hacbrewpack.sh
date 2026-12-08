@@ -43,6 +43,11 @@ command -v sha256sum >/dev/null || command -v shasum >/dev/null ||
 # SHA-256 of a file: sha256sum, or shasum where there is none (macOS before 15).
 sum() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "$1" | cut -d' ' -f1; }
 JOBS=$(getconf _NPROCESSORS_ONLN)
+# On macOS, the oldest system the shipped tools run on (the same as the
+# translator's .NET 10); without it the compiler takes this computer's.
+if [ "$(uname -s)" = Darwin ]; then
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+fi
 
 mkdir -p "$ROOT/external/bin"
 if [ ! -d "$SRC/.git" ]; then

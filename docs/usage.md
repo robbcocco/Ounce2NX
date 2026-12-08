@@ -183,7 +183,8 @@ A pack built by the desktop app is in `packs/<folder>/` of the output folder
 you chose, or else in the game's work folder (the Shader pack step names
 it). Titles are in `titles/` of the output folder, or else `build/games/`.
 The AppImage's checkout, with `build/` and `scripts/`, is in
-`~/.local/share/ounce2nx/checkouts/`.
+`~/.local/share/ounce2nx/checkouts/`; the macOS app's in
+`~/Library/Ounce2NX/checkouts/`.
 
 FAT32 cannot store a file of 4 GiB or more. Put such a RomFS file on the
 card as a folder `<name>.o2n-parts` holding parts `0`, `1`, ... of
