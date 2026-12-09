@@ -56,8 +56,8 @@ In WSL2 with Ubuntu: see the [README](../README.md#windows-wsl2).
 ### Does it run on macOS?
 
 Built from source, on macOS 11 or newer: see
-[building.md](building.md#macos). Copies to the console go over FTP or a
-card reader.
+[building.md](building.md#macos). Copies to the console go over FTP, over
+USB from hekate (USB mass storage), or a card reader.
 
 ### How do I report a problem?
 

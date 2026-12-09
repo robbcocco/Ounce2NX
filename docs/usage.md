@@ -130,8 +130,10 @@ run `sdftp.py push-movies games/<folder>`.
 
 `scripts/sdftp.py` writes only under `sdmc:/switch/ounce2nx/`. It uses FTP
 by default (`O2N_FTP_HOST` in `.env`). Put `--via usb` before the command for
-the console's USB file transfer app (needs `gio` and gvfs-mtp), or
-`--via <folder>` for a card reader. A copy that stopped can be run again.
+the console's USB file transfer app (needs `gio` and gvfs-mtp; on macOS:
+the SD card from hekate's USB mass storage, Tools, USB Tools, SD Card, found
+among the mounted drives), or `--via <folder>` for a card reader. A copy
+that stopped can be run again.
 
 | Command | What it does |
 |---|---|

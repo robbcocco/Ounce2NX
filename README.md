@@ -67,8 +67,8 @@ Run the AppImage in WSL2 with Ubuntu.
 
 There is no prebuilt app for macOS yet: build it from source
 ([docs/building.md](docs/building.md#macos)), then start
-`build/gui/Ounce2NX.app`. Copy to the console over FTP or with a card
-reader; USB copying needs Linux.
+`build/gui/Ounce2NX.app`. Copy to the console over FTP, over USB from
+hekate (Tools, USB Tools, SD Card), or with a card reader.
 
 ## Building from source
 

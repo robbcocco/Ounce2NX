@@ -7,7 +7,8 @@ Every command works every way (scripts/o2n_card.py):
   ftp            the console's FTP app (for example ftpd); the default
   usb            the console's USB file transfer app (MTP), with gio (glib2,
                  gvfs-mtp): faster for big files. Any gio URI (mtp://...,
-                 file:///...) works the same way.
+                 file:///...) works the same way. On macOS: the SD card from
+                 hekate's USB mass storage, found among the mounted drives.
   <card folder>  the SD card mounted on this computer (a card reader)
 O2N_VIA sets the way when --via is not given. Writes are confined to
 /switch/ounce2nx/; nothing else on the card is touched. Every file goes to

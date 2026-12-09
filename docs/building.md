@@ -30,7 +30,9 @@ sudo dkp-pacman -S switch-dev deko3d uam switch-glm
 macOS's own bison is too old for uam: `make shader-tools` puts Homebrew's
 first. `make gui` builds the app bundle `build/gui/Ounce2NX.app`. There are
 no prebuilt tools for macOS: build them in the checkout as below. Copies to
-the console go over FTP or a card reader (USB copies need Linux's gio).
+the console go over FTP, a card reader, or USB from hekate's USB mass
+storage (`--via usb` finds the card among the mounted drives); the console's
+MTP apps need Linux's gio.
 
 ## First setup
 

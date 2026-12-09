@@ -463,7 +463,7 @@ FIX = {
     },
     "usb": {
         "linux": "Install glib2 and gvfs-mtp (gio) for copies over USB; FTP needs nothing",
-        "any": "USB copies work only on Linux so far; use FTP or a card reader",
+        "any": "USB copies work only on Linux and macOS so far; use FTP or a card reader",
     },
     "console": {
         "any": "Start an FTP app on the console (for example ftpd) and enter the address "
@@ -472,6 +472,8 @@ FIX = {
     # A card that cannot be reached over the other ways.
     "console_usb": {
         "any": "Start a USB file transfer app (MTP) on the console and plug the cable in",
+        "macos": "In hekate on the console, start Tools, USB Tools, SD Card, and plug the "
+                 "cable in",
     },
     "console_folder": {
         "any": "Choose the SD card in a card reader, or the folder that stands in for it",
@@ -626,10 +628,17 @@ def doctor_checks():
     ffmpeg, ffmpeg_why = ffmpeg_check()
     out.append(check("ffmpeg", "ffmpeg with VP9", ["movies"], not ffmpeg_why,
                      ffmpeg_why or ffmpeg, optional=True))
-    gio = which_any("gio") if platform_name() == "linux" else None
-    out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
-                     gio or ("not found" if platform_name() == "linux" else
-                             "not available on this system"), optional=True))
+    if platform_name() == "macos":
+        # macOS reaches the card itself over USB (hekate's USB mass
+        # storage, scripts/o2n_card.py): nothing to install.
+        out.append(check("usb", "USB copies (hekate)", ["usb"], True,
+                         "the SD card over USB from hekate (USB mass storage)",
+                         optional=True))
+    else:
+        gio = which_any("gio") if platform_name() == "linux" else None
+        out.append(check("usb", "USB copies (gio)", ["usb"], bool(gio),
+                         gio or ("not found" if platform_name() == "linux" else
+                                 "not available on this system"), optional=True))
     via = (os.environ.get("O2N_VIA") or "ftp").strip()
     if via == "ftp":
         host = os.environ.get("O2N_FTP_HOST") or os.environ.get("O2N_DEVICE_IP")

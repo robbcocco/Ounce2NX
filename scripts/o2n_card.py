@@ -6,7 +6,10 @@
                  (GLib's file tool; gvfs-mtp); the first MTP storage that has
                  switch/ounce2nx, or on a card Ounce2NX never reached, the one
                  storage with a switch folder. Any other gio URI (mtp://...,
-                 file:///...) works the same way.
+                 file:///...) works the same way. On macOS (no gvfs) the card
+                 itself over USB instead: hekate's USB mass storage (Tools,
+                 USB Tools, SD Card), found among the mounted volumes as
+                 pick_storage picks a storage.
   <card folder>  the card itself, mounted on this computer (a card reader)
 
 Paths are the card's, from its root (/switch/ounce2nx/...). Every way lists,
@@ -701,6 +704,25 @@ def ftp_connect():
     return ftp
 
 
+def ums_card(volumes="/Volumes"):
+    """macOS: the folder of the console's SD card mounted over USB (hekate's
+    USB mass storage) or a card reader: the mounted volume pick_storage
+    picks."""
+    try:
+        names = sorted(os.listdir(volumes))
+    except OSError:
+        names = []
+    roots = [p for p in (os.path.join(volumes, n) for n in names) if os.path.ismount(p)]
+    found = pick_storage(roots, os.path.isdir)
+    if found:
+        return found
+    if not any(os.path.isdir(r + "/switch") for r in roots):
+        raise CardError("no SD card found over USB: in hekate on the console, start Tools, "
+                        "USB Tools, SD Card, and plug the cable in")
+    raise CardError("several mounted drives have a switch folder and none has "
+                    "switch/ounce2nx: choose the SD card's folder instead")
+
+
 def open_card(via, tmpdir=None):
     """The card the way via names: 'ftp' (or empty), 'usb' (or 'mtp'), a gio
     URI, or the folder of a mounted card."""
@@ -709,6 +731,8 @@ def open_card(via, tmpdir=None):
     if via == "ftp":
         return FtpCard(ftp_connect)
     if via in ("usb", "mtp"):
+        if sys.platform == "darwin":
+            return LocalCard(ums_card())
         return GioCard(mtp_card(), tmpdir)
     if "://" in via:
         return GioCard(via, tmpdir)
