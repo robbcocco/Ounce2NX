@@ -47,6 +47,13 @@
 /* Once past O2N_SWAP_RAM_MIB, compressed chunks go on to the file until
    this much below it. */
 #define Z_SLACK (64ull << 20)
+/* The file thread writes at most this much at once, and before each piece
+   waits up to WRITE_YIELD_NS while the swap thread reads the file or a
+   game thread waits for a chunk: those reads do not queue behind a long
+   write on the SD card. Not while compressed chunks are far past
+   O2N_SWAP_RAM_MIB, or the swap thread asked for room. */
+#define WRITE_PIECE (256u << 10)
+#define WRITE_YIELD_NS (20ull * 1000000ull)
 /* Places of chunks no longer swapped are looked for at most this often
    while chunks go out. */
 #define COLLECT_NS 1000000000ull
@@ -111,6 +118,7 @@ static struct {
     uint64_t busy[SWAP_AHEAD]; /* index + 1 of chunks being read back: their places stay */
     uint32_t on_bell;          /* rung when compressed chunks pile up */
     bool on_now;               /* the swap thread wants room: move on below O2N_SWAP_RAM_MIB too */
+    uint32_t reading;          /* the swap thread reads chunks back (the file thread yields) */
     Semaphore z_go, z_done;    /* the helper's job, and its end */
     struct ZJob *zjob;
     char path[128];
@@ -505,14 +513,38 @@ static bool still_there(const Put *p)
            bit(g_o2n_commit.swapped, p->idx) && !is_busy(p->idx);
 }
 
+/* A game thread waits for a chunk, or the swap thread reads chunks back. */
+static bool reads_wanted(void)
+{
+    if (__atomic_load_n(&g_sw.reading, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_o2n_commit.swap_fault, __ATOMIC_ACQUIRE)) {
+        return true;
+    }
+    for (uint32_t k = 0; k < SWAP_REQS; k++) {
+        if (__atomic_load_n(&g_sw.req[k], __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void yield_to_reads(void)
+{
+    for (uint64_t t0 = armGetSystemTick();
+         reads_wanted() && armTicksToNs(armGetSystemTick() - t0) < WRITE_YIELD_NS;) {
+        svcSleepThread(200000);
+    }
+}
+
 /* Writes each to a place of its own in the file through buf, one write for
    each run of places that follow each other, and sets ok, sd_at and zlen of
    those written. Chunks moved on from the compressed range (moving) are
    copied with the lock held, and kept in the file only if they are still
    there (their compressed copy then goes); the others are the caller's own.
-   The writes run without the lock. A failed write leaves the file unused
-   from then on. */
-static void sd_write(Put *p, uint32_t n, uint8_t *buf, bool moving)
+   The writes run without the lock, in pieces of WRITE_PIECE that yield to
+   reads first (yield). A failed write leaves the file unused from then
+   on. */
+static void sd_write(Put *p, uint32_t n, uint8_t *buf, bool moving, bool yield)
 {
     uint64_t off[SWAP_BATCH], size = 0;
     mutexLock(&g_sw.lock);
@@ -552,11 +584,18 @@ static void sd_write(Put *p, uint32_t n, uint8_t *buf, bool moving)
             end += pages_of(p[j].len);
             j++;
         }
-        u64 t0 = armGetSystemTick();
-        rc = fsFileWrite(&g_sw.file, (s64)p[i].at * PAGE, buf + off[i],
-                         (u64)(end - p[i].at) * PAGE, FsWriteOption_None);
-        __atomic_add_fetch(&g_st.write_ns, armTicksToNs(armGetSystemTick() - t0),
-                           __ATOMIC_RELAXED);
+        for (u64 at = 0, all = (u64)(end - p[i].at) * PAGE; at < all && R_SUCCEEDED(rc);) {
+            u64 piece = all - at < WRITE_PIECE ? all - at : WRITE_PIECE;
+            if (yield) {
+                yield_to_reads();
+            }
+            u64 t0 = armGetSystemTick();
+            rc = fsFileWrite(&g_sw.file, (s64)p[i].at * PAGE + (s64)at, buf + off[i] + at, piece,
+                             FsWriteOption_None);
+            __atomic_add_fetch(&g_st.write_ns, armTicksToNs(armGetSystemTick() - t0),
+                               __ATOMIC_RELAXED);
+            at += piece;
+        }
         for (uint32_t k = i; k < j; k++) {
             p[k].ok = R_SUCCEEDED(rc);
         }
@@ -786,7 +825,7 @@ static uint32_t ram_out(void)
     if (pile) {
         on_ring();
     }
-    sd_write(p, np, g_sw.wr_buf, false);
+    sd_write(p, np, g_sw.wr_buf, false, false);
     for (uint32_t k = 0; k < np; k++) {
         if (p[k].ok) {
             b.back[p[k].i] = false;
@@ -806,8 +845,9 @@ static uint32_t ram_out(void)
 }
 
 /* The file thread: moves up to SWAP_BATCH compressed chunks on to the file,
-   those that went out of memory first. Returns the chunks moved. */
-static uint32_t z_on(void)
+   those that went out of memory first; urgent (the swap thread wants room)
+   writes without yielding to reads. Returns the chunks moved. */
+static uint32_t z_on(bool urgent)
 {
     if (g_sw.sd_off) {
         return 0;
@@ -828,7 +868,8 @@ static uint32_t z_on(void)
                      .from = __atomic_load_n(&g_sw.z_at[idx[k]], __ATOMIC_RELAXED),
                      .born = __atomic_load_n(&g_sw.born[idx[k]], __ATOMIC_RELAXED)};
     }
-    sd_write(p, n, g_sw.on_buf, true);
+    uint64_t far = ((uint64_t)O2N_SWAP_RAM_MIB << 20) + 2 * Z_SLACK;
+    sd_write(p, n, g_sw.on_buf, true, !urgent && g_sw.zbytes <= far);
     uint32_t went = 0;
     for (uint32_t k = 0; k < n; k++) {
         went += p[k].ok;
@@ -965,14 +1006,20 @@ static bool unpack(const uint8_t *src, uint32_t len, uint8_t *dst)
 }
 
 /* The chunks' content into in_buf, from memory or from the file (places
-   that follow each other there in one read), setting ok. Returns what
-   failed for the first, or NULL. Busy chunks: their places stay. */
+   that follow each other there in one read), setting ok. A chunk read
+   ahead from the file comes only in the read of one before it (no seek of
+   its own). Returns what failed for the first, or NULL. Busy chunks: their
+   places stay. */
 static const char *fetch(InJob *j, const Place *pl)
 {
     for (uint32_t k = 0; k < j->n;) {
         if (pl[k].z_at != NONE) {
             j->ok[k] = unpack((const uint8_t *)(uintptr_t)z_addr(pl[k].z_at), pl[k].len,
                               g_sw.in_buf + (uint64_t)k * g_sw.chunk);
+            k++;
+            continue;
+        }
+        if (k > 0) {
             k++;
             continue;
         }
@@ -1015,8 +1062,8 @@ static void in_failed(uint64_t idx, const char *what)
     }
 }
 
-/* Reads the chunk back, with the swapped chunks after it that went out
-   with it while there is room to spare, all mapped in one pause. */
+/* Reads the chunk back, with the swapped chunks after it while there is
+   room (the game reads on where it read), all mapped in one pause. */
 static void swap_in(uint64_t idx)
 {
     O2nCommit *c = &g_o2n_commit;
@@ -1025,14 +1072,15 @@ static void swap_in(uint64_t idx)
     }
     InJob j = {.n = 0};
     Place pl[SWAP_AHEAD];
-    /* Read ahead only with room to spare: the swap keeps SWAP_LOW free. */
+    /* Read ahead unless memory is short (g_sw.urgent: under SWAP_LOW / 2, or
+       threads wait for it): the swap takes the oldest chunks out for it. */
     uint32_t want =
-        !g_sw.urgent && free_bytes() > SWAP_LOW + (uint64_t)SWAP_AHEAD * g_sw.chunk ? SWAP_AHEAD
-                                                                                     : 1;
+        !g_sw.urgent && free_bytes() > SWAP_LOW / 2 + (uint64_t)SWAP_AHEAD * g_sw.chunk
+            ? SWAP_AHEAD
+            : 1;
     mutexLock(&g_sw.lock);
     for (uint64_t x = idx; x < g_sw.nchunks && j.n < want; x++) {
-        if (x > idx && (!bit(c->swapped, x) || bit(c->bitmap, x) ||
-                        g_sw.born[x] != g_sw.born[idx])) {
+        if (x > idx && (!bit(c->swapped, x) || bit(c->bitmap, x))) {
             break;
         }
         if (g_sw.z_at[x] == NONE && g_sw.sd_at[x] == NONE) {
@@ -1049,7 +1097,9 @@ static void swap_in(uint64_t idx)
         in_failed(idx, "kept nowhere");
         return;
     }
+    __atomic_add_fetch(&g_sw.reading, 1, __ATOMIC_ACQ_REL);
     const char *what = fetch(&j, pl);
+    __atomic_sub_fetch(&g_sw.reading, 1, __ATOMIC_ACQ_REL);
     bool done = false;
     for (int tries = 0; !what && !done && tries < 16; tries++) {
         if (!o2n_reclaim_paused(false, in_paused, &j)) {
@@ -1190,7 +1240,7 @@ static void on_main(void *arg)
     while (g_sw.on) {
         uint32_t bell = __atomic_load_n(&g_sw.on_bell, __ATOMIC_ACQUIRE);
         bool now = __atomic_exchange_n(&g_sw.on_now, false, __ATOMIC_ACQ_REL);
-        if ((want_on() || now) && z_on()) {
+        if ((want_on() || now) && z_on(now)) {
             continue;
         }
         svcWaitForAddress(&g_sw.on_bell, ArbitrationType_WaitIfEqual, bell, SWAP_IDLE_NS);
