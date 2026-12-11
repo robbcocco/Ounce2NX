@@ -1659,8 +1659,9 @@ def norm(msg):
 
 def main():
     # A build reads from every extraction part with wanted shaders, all open
-    # at once (make_jobs, write_inputs), one part per RomFS file with any: more
-    # than the 256 files macOS allows by default. The hard limit can be
+    # at once (make_jobs, write_inputs), one part per large RomFS file with
+    # any, or per batch of small ones: more than the 256 files macOS allows by
+    # default on a large dump. The hard limit can be
     # unlimited there while setrlimit refuses more than kern.maxfilesperproc,
     # hence the cap.
     try:

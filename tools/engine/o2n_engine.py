@@ -2687,6 +2687,8 @@ def run_tool(folder, step, argv):
             if m:
                 emit("progress", task=task, done=int(m.group(1)), total=int(m.group(2)),
                      unit=unit, text=text)
+                if task == "extract":
+                    emit("log", level="info", text=redact(line))
                 break
         else:
             emit("log", level="info", text=redact(line))

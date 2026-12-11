@@ -67,8 +67,8 @@ class ShaderPerformance(unittest.TestCase):
         entries = archive_entry(0, 17) + archive_entry(1) + archive_entry(0, 42) + archive_entry(2)
         (romfs / "archive").write_bytes(extract.PDRK + struct.pack("<Q", 16) + entries)
         (romfs / "second").write_bytes(archive_entry(0, 9))
-        trees = []
-        with patch.object(extract, "IDRK_SPLIT_MIN_BYTES", 0):
+        results = []
+        with patch.object(extract, "IDRK_SPLIT_MIN_BYTES", 0), patch.object(extract, "LOOSE_FILE_BYTES", 1):
             ranges = extract.idrk_ranges(romfs / "archive", len(entries) + 16, 2)
             self.assertEqual(len(ranges), 2)
             for workers in (1, 2):
@@ -76,11 +76,19 @@ class ShaderPerformance(unittest.TestCase):
                 argv = ["extract", "-j", str(workers), str(exefs), str(romfs), str(out)]
                 with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
                     extract.main()
-                trees.append({p.relative_to(out).as_posix(): p.read_bytes()
-                              for p in out.rglob("*") if p.is_file()})
-        self.assertEqual(*trees)
-        self.assertEqual(trees[0]["parts/1.bin"][0x30], 17)
-        self.assertEqual(len(trees[0]["shaders.tsv"].splitlines()), 4)
+                shaders = {}
+                for row in (out / "shaders.tsv").read_text().splitlines()[1:]:
+                    key, stage, part, offset, nctl, ncode, source = row.split("\t")
+                    with (out / "parts" / part).open("rb") as f:
+                        f.seek(int(offset))
+                        shaders[key] = stage, source, f.read(int(nctl) + int(ncode))
+                results.append((shaders, (out / "programs.tsv").read_bytes(),
+                                (out / "summary.txt").read_bytes()))
+            self.assertEqual(len(list((self.work / "2" / "parts").iterdir())), 3)
+        self.assertEqual(*results)
+        self.assertEqual(len(results[0][0]), 3)
+        self.assertEqual(sorted(code[0x30] for _, _, code in results[0][0].values()), [0, 0, 17])
+        self.assertNotIn(b"one key with two stages", results[0][2])
 
     def test_extractor_identity_and_jobs(self):
         want = engine.extractor_identity(str(SHADERS / "o2n_shextract.py"))
