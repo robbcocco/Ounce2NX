@@ -213,6 +213,25 @@ bool o2n_s2_nmouse_merged(uint64_t *out)
     return true;
 }
 
+/* The USB mouse's pointer: handle 0 too. */
+bool o2n_s2_nmouse_standard(uint64_t *out)
+{
+    FIRST("nn::hid::GetStandardMouseNmouseHandle: handle 0, with no states");
+    if (out) {
+        *out = 0;
+    }
+    return true;
+}
+
+bool o2n_s2_nmouse_position(uint64_t handle, int x, int y)
+{
+    (void)handle;
+    (void)x;
+    (void)y;
+    FIRST("nn::hid::SetNmousePointerPosition: no pointer to move");
+    return true;
+}
+
 int o2n_s2_nmouse_handles(void *out, int n, uint32_t id)
 {
     (void)out;
@@ -244,10 +263,13 @@ bool o2n_s2_nmouse_states(int *count, void *out, int n, uint64_t handle)
     return true;
 }
 
+/* The Joy-Con 2 and USB mouse button mappings. The SDK sends Switch 2 hid
+   commands (3143 for the mouse's), which a Switch 1 answers with an error,
+   and aborts. */
 void o2n_s2_nmouse_config(const void *config)
 {
     (void)config;
-    FIRST("nn::hid::SetNmouseButtonConfigJoy*Jcms: no sensor to configure");
+    FIRST("nn::hid::SetNmouseButtonConfig*: no Joy-Con 2 sensor or mouse to configure");
 }
 
 /* --- nn::nifm network profile ------------------------------------------------- */

@@ -33,6 +33,8 @@ void o2n_s2_nmouse_initialize(void *work, size_t size, int w, int h);
 void o2n_s2_nmouse_finalize(void);
 void o2n_s2_nmouse_sources(uint32_t types);
 bool o2n_s2_nmouse_merged(uint64_t *out);
+bool o2n_s2_nmouse_standard(uint64_t *out);
+bool o2n_s2_nmouse_position(uint64_t handle, int x, int y);
 int o2n_s2_nmouse_handles(void *out, int n, uint32_t id);
 bool o2n_s2_nmouse_types(uint32_t *out, uint64_t handle);
 bool o2n_s2_nmouse_states(int *count, void *out, int n, uint64_t handle);
