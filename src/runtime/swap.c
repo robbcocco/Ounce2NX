@@ -23,9 +23,8 @@
 #define SWAP_HIGH (320ull << 20)
 /* Chunks taken out in one pause, and moved on to the file at once. */
 #define SWAP_BATCH 32u
-/* A chunk read back is passed over by this many sweeps of the chunks
-   before it may go out again. */
-#define SWAP_HEAT 4u
+/* Failures logged one by one; later ones are only counted. */
+#define SWAP_LOG_FAILS 8u
 /* Requests of o2n_commit_range's callers, at once. */
 #define SWAP_REQS 16u
 /* A caller of o2n_commit_range waits this long between looks, and gives up
@@ -72,8 +71,13 @@ static struct {
     uint32_t *z_at;  /* per chunk: its first page in the compressed range, or NONE */
     uint32_t *sd_at; /* per chunk: its first page in the file, or NONE */
     uint32_t *zlen;  /* per chunk, where it is kept: its compressed bytes, 0 if as it is */
-    uint8_t *heat;   /* per chunk: sweeps to pass it over */
-    uint64_t cursor, z_cursor; /* chunk indices the next sweeps start at */
+    /* Per chunk: the sweep it was first seen mapped in, or went out in
+       (0: neither). The oldest go out first, from memory and from the
+       compressed range alike; a chunk read back is the youngest. */
+    uint32_t *born;
+    uint32_t epoch;            /* sweeps so far (one per batch out of memory) */
+    uint32_t floor, z_floor;   /* chunks born at or before go first */
+    uint64_t cursor, z_cursor; /* chunk indices the next looks start at */
     uint64_t collected;        /* tick of the last look for places no longer wanted */
     uint8_t *out_buf; /* SWAP_BATCH chunks: the copies one pause takes */
     uint8_t *wr_buf;  /* SWAP_BATCH chunks: what one write puts in the file */
@@ -95,6 +99,7 @@ static struct {
     uint64_t failed_out, failed_in, pauses;
     uint64_t pack_ns, unpack_ns, write_ns, read_ns;
     uint32_t last_rc;
+    uint32_t logged; /* failures logged */
 } g_st;
 
 static uint64_t free_bytes(void)
@@ -278,6 +283,78 @@ static void collect_now_and_then(void)
     }
 }
 
+/* --- age ------------------------------------------------------------------------- */
+
+/* A new sweep: chunks mapped since the last are born in it, and chunks
+   neither mapped nor swapped are not born. */
+static void observe(void)
+{
+    const O2nCommit *c = &g_o2n_commit;
+    uint32_t e = ++g_sw.epoch;
+    for (uint64_t w = 0; w * 64 < g_sw.nchunks; w++) {
+        uint64_t m = __atomic_load_n(&c->bitmap[w], __ATOMIC_ACQUIRE);
+        uint64_t s = __atomic_load_n(&c->swapped[w], __ATOMIC_ACQUIRE);
+        for (uint64_t i = w * 64, j = 0; j < 64 && i < g_sw.nchunks; i++, j++) {
+            if ((m >> j) & 1) {
+                if (!g_sw.born[i]) {
+                    g_sw.born[i] = e;
+                }
+            } else if (!((s >> j) & 1)) {
+                g_sw.born[i] = 0;
+            }
+        }
+    }
+}
+
+static bool may_go_out(uint64_t idx)
+{
+    const O2nCommit *c = &g_o2n_commit;
+    return bit(c->bitmap, idx) && !bit(c->swapped, idx) && !(c->holes && bit(c->holes, idx));
+}
+
+static bool may_go_on(uint64_t idx)
+{
+    return g_sw.z_at[idx] != NONE && bit(g_o2n_commit.swapped, idx);
+}
+
+/* Up to max chunks that ok takes, the oldest first: those born at or before
+   *floor, from *cursor on in address order; when they run out, the floor
+   rises to the oldest left. */
+static uint32_t pick_oldest(uint64_t n, bool (*ok)(uint64_t), uint64_t *cursor, uint32_t *floor,
+                            uint64_t *out, uint32_t max)
+{
+    uint32_t got = 0;
+    for (int pass = 0; pass < 2 && got < max; pass++) {
+        uint32_t oldest = UINT32_MAX;
+        for (uint64_t k = 0; k < n && got < max; k++) {
+            uint64_t idx = (*cursor + k) % n;
+            if (!ok(idx)) {
+                continue;
+            }
+            uint32_t b = g_sw.born[idx];
+            if (b > *floor) {
+                oldest = b < oldest ? b : oldest;
+                continue;
+            }
+            bool twice = false;
+            for (uint32_t i = 0; i < got && !twice; i++) {
+                twice = out[i] == idx;
+            }
+            if (!twice) {
+                out[got++] = idx;
+                *cursor = (idx + 1) % n;
+            }
+        }
+        if (got < max) {
+            if (oldest == UINT32_MAX) {
+                break;
+            }
+            *floor = oldest;
+        }
+    }
+    return got;
+}
+
 /* --- the file -------------------------------------------------------------------- */
 
 typedef struct {
@@ -365,6 +442,7 @@ static void out_paused(void *ctx)
         if (!bit(c->bitmap, idx) || (c->holes && bit(c->holes, idx)) || bit(c->swapped, idx) ||
             o2n_reclaim_skipped(a) || !ops->plain(a, g_sw.chunk) ||
             ops->protect(a, g_sw.chunk, false)) {
+            g_sw.born[idx] = g_sw.epoch; /* behind the others now */
             g_st.kept++;
             continue;
         }
@@ -377,6 +455,7 @@ static void out_paused(void *ctx)
             __atomic_fetch_or(&c->bitmap[idx / 64], w, __ATOMIC_ACQ_REL);
             __atomic_fetch_and(&c->swapped[idx / 64], ~w, __ATOMIC_ACQ_REL);
             ops->protect(a, g_sw.chunk, true);
+            g_sw.born[idx] = g_sw.epoch;
             g_st.refused++;
             continue;
         }
@@ -414,19 +493,9 @@ static uint32_t ram_out(void)
     if (n > g_sw.nchunks) {
         n = g_sw.nchunks;
     }
+    observe();
     OutBatch b = {.n = 0};
-    for (uint64_t k = 0; k < n && b.n < SWAP_BATCH; k++) {
-        uint64_t idx = (g_sw.cursor + k) % n;
-        if (!bit(c->bitmap, idx) || bit(c->swapped, idx) || (c->holes && bit(c->holes, idx))) {
-            continue;
-        }
-        if (g_sw.heat[idx]) {
-            g_sw.heat[idx]--;
-            continue;
-        }
-        b.idx[b.n++] = idx;
-        g_sw.cursor = (idx + 1) % n;
-    }
+    b.n = pick_oldest(n, may_go_out, &g_sw.cursor, &g_sw.floor, b.idx, SWAP_BATCH);
     if (!b.n || !o2n_reclaim_paused(true, out_paused, &b)) {
         return 0;
     }
@@ -438,6 +507,7 @@ static uint32_t ram_out(void)
             continue;
         }
         uint64_t idx = b.idx[i];
+        g_sw.born[idx] = g_sw.epoch;
         /* Places from a time it was out before (zero filled since). */
         z_drop(idx);
         sd_drop(idx);
@@ -476,28 +546,22 @@ static uint32_t ram_out(void)
     return went;
 }
 
-/* Moves up to SWAP_BATCH compressed chunks on to the file, in address
-   order. Returns the chunks moved. */
+/* Moves up to SWAP_BATCH compressed chunks on to the file, those that went
+   out of memory first. Returns the chunks moved. */
 static uint32_t z_on(void)
 {
-    const O2nCommit *c = &g_o2n_commit;
     if (g_sw.sd_off) {
         return 0;
     }
     collect_now_and_then();
+    uint64_t idx[SWAP_BATCH];
+    uint32_t n = pick_oldest(g_sw.nchunks, may_go_on, &g_sw.z_cursor, &g_sw.z_floor, idx,
+                             SWAP_BATCH);
     Put p[SWAP_BATCH];
-    uint32_t n = 0;
-    for (uint64_t k = 0; k < g_sw.nchunks && n < SWAP_BATCH; k++) {
-        uint64_t idx = (g_sw.z_cursor + k) % g_sw.nchunks;
-        uint32_t at = g_sw.z_at[idx];
-        if (at == NONE || !bit(c->swapped, idx)) {
-            continue;
-        }
-        p[n] = (Put){.idx = idx,
-                     .src = (const uint8_t *)(uintptr_t)z_addr(at),
-                     .len = g_sw.zlen[idx]};
-        n++;
-        g_sw.z_cursor = (idx + 1) % g_sw.nchunks;
+    for (uint32_t k = 0; k < n; k++) {
+        p[k] = (Put){.idx = idx[k],
+                     .src = (const uint8_t *)(uintptr_t)z_addr(g_sw.z_at[idx[k]]),
+                     .len = g_sw.zlen[idx[k]]};
     }
     if (!n) {
         return 0;
@@ -566,8 +630,9 @@ static void in_paused(void *ctx)
     j->mapped = true;
 }
 
-/* The chunk's content into in_buf, from memory or from the file. */
-static bool fetch(uint64_t idx)
+/* The chunk's content into in_buf, from memory or from the file. Returns
+   what failed, or NULL. */
+static const char *fetch(uint64_t idx)
 {
     uint32_t len = g_sw.zlen[idx];
     const uint8_t *src;
@@ -582,21 +647,33 @@ static bool fetch(uint64_t idx)
         g_st.read_ns += armTicksToNs(armGetSystemTick() - t0);
         if (R_FAILED(rc) || got != want) {
             g_st.last_rc = R_FAILED(rc) ? rc : 0xffffffffu;
-            return false;
+            return "reading the file";
         }
         src = dst;
     }
     if (!len) {
-        return true;
+        return NULL;
     }
     u64 t0 = armGetSystemTick();
     long got = o2n_lz4_decompress(src, len, g_sw.in_buf, g_sw.chunk);
     g_st.unpack_ns += armTicksToNs(armGetSystemTick() - t0);
     if (got != (long)g_sw.chunk) {
         g_st.last_rc = 0xfffffffeu;
-        return false;
+        return "decompressing";
     }
-    return true;
+    return NULL;
+}
+
+static void in_failed(uint64_t idx, const char *what)
+{
+    g_st.failed_in++;
+    if (g_st.logged < SWAP_LOG_FAILS) {
+        g_st.logged++;
+        O2N_ERR("swap: chunk 0x%lx did not come back: %s (0x%x; compressed at page %d, in the "
+                "file at page %d, %u bytes)",
+                (unsigned long)addr_of(idx), what, g_st.last_rc, (int)g_sw.z_at[idx],
+                (int)g_sw.sd_at[idx], g_sw.zlen[idx]);
+    }
 }
 
 static void swap_in(uint64_t idx)
@@ -609,11 +686,12 @@ static void swap_in(uint64_t idx)
     if (!in_z && g_sw.sd_at[idx] == NONE) {
         /* Cannot happen: a swapped chunk is kept somewhere. It reads zero now. */
         o2n_commit_take_swapped(c, idx);
-        g_st.failed_in++;
+        in_failed(idx, "kept nowhere");
         return;
     }
-    if (!fetch(idx)) {
-        g_st.failed_in++;
+    const char *what = fetch(idx);
+    if (what) {
+        in_failed(idx, what);
         return; /* the waiting thread gives up after its time */
     }
     for (int tries = 0; tries < 16; tries++) {
@@ -626,7 +704,7 @@ static void swap_in(uint64_t idx)
         if (j.mapped) {
             z_drop(idx);
             sd_drop(idx);
-            g_sw.heat[idx] = SWAP_HEAT;
+            g_sw.born[idx] = g_sw.epoch;
             if (in_z) {
                 g_st.in_z++;
             } else {
@@ -639,8 +717,8 @@ static void swap_in(uint64_t idx)
             return;
         }
         if (!o2n_commit_rc_waits(j.rc)) {
-            g_st.failed_in++;
             g_st.last_rc = j.rc;
+            in_failed(idx, "mapping it");
             return;
         }
         /* No memory to map it into: make some (in_buf holds it meanwhile). */
@@ -649,7 +727,7 @@ static void swap_in(uint64_t idx)
             z_on();
         }
     }
-    g_st.failed_in++;
+    in_failed(idx, "no pause or no memory in 16 tries");
 }
 
 /* o2n_commit_range's callers (O2nCommit swap_in): ask, then wait for the
@@ -676,6 +754,10 @@ static uint32_t ask_in(uint64_t idx)
         }
         svcSleepThread(SWAP_STEP_NS);
     }
+    O2N_ERR("swap: chunk 0x%lx asked for (an SVC's buffer or a GPU block) did not come back in "
+            "%u s",
+            (unsigned long)addr_of(idx),
+            (unsigned)(SWAP_GIVE_UP_STEPS * SWAP_STEP_NS / 1000000000ull));
     return RC_TIMED_OUT;
 }
 
@@ -815,12 +897,12 @@ bool o2n_swap_start(const char *path, uint32_t mib)
     g_sw.z_at = (uint32_t *)malloc(g_sw.nchunks * sizeof(uint32_t));
     g_sw.sd_at = (uint32_t *)malloc(g_sw.nchunks * sizeof(uint32_t));
     g_sw.zlen = (uint32_t *)calloc(g_sw.nchunks, sizeof(uint32_t));
-    g_sw.heat = (uint8_t *)calloc(g_sw.nchunks, 1);
+    g_sw.born = (uint32_t *)calloc(g_sw.nchunks, sizeof(uint32_t));
     g_sw.out_buf = (uint8_t *)aligned_alloc(0x1000, SWAP_BATCH * g_sw.chunk);
     g_sw.wr_buf = (uint8_t *)aligned_alloc(0x1000, SWAP_BATCH * g_sw.chunk);
     g_sw.in_buf = (uint8_t *)aligned_alloc(0x1000, g_sw.chunk);
     g_sw.z_buf = (uint8_t *)aligned_alloc(0x1000, g_sw.chunk);
-    if (!c->swapped || !g_sw.z_at || !g_sw.sd_at || !g_sw.zlen || !g_sw.heat || !g_sw.out_buf ||
+    if (!c->swapped || !g_sw.z_at || !g_sw.sd_at || !g_sw.zlen || !g_sw.born || !g_sw.out_buf ||
         !g_sw.wr_buf || !g_sw.in_buf || !g_sw.z_buf ||
         !runs_init(&g_sw.sd, (uint32_t)(size / PAGE))) {
         O2N_ERR("swap: out of memory for its bookkeeping; no swap");
@@ -867,26 +949,26 @@ void o2n_swap_log_status(bool final)
     last_in = in;
     last_on = g_st.z_on;
     uint64_t kib = g_sw.chunk >> 10;
-    O2N_INFO("swap: out %lu MiB (%lu MiB compressed to %lu MiB, %lu MiB to the file as it is), "
-             "%lu MiB moved on to the file; compressed in memory now %lu MiB (peak %lu MiB); "
-             "file %lu of %lu MiB used",
+    O2N_INFO("swap: out %lu MiB: %lu MiB compressed to %lu MiB, %lu MiB to the file as it is; "
+             "%lu MiB moved on to the file",
              (unsigned long)(out * kib >> 10), (unsigned long)(g_st.z_out * kib >> 10),
              (unsigned long)(g_st.z_bytes >> 20), (unsigned long)(g_st.raw_out * kib >> 10),
-             (unsigned long)(g_st.z_on * kib >> 10), (unsigned long)(g_sw.zbytes >> 20),
-             (unsigned long)(g_st.z_peak >> 20),
+             (unsigned long)(g_st.z_on * kib >> 10));
+    O2N_INFO("swap: compressed in memory %lu MiB (peak %lu), file %lu of %lu MiB used; read back "
+             "%lu MiB from memory, %lu MiB from the file (%lu by faults)",
+             (unsigned long)(g_sw.zbytes >> 20), (unsigned long)(g_st.z_peak >> 20),
              (unsigned long)((uint64_t)(g_sw.sd.n - g_sw.sd.nfree) * PAGE >> 20),
-             (unsigned long)((uint64_t)g_sw.sd.n * PAGE >> 20));
-    O2N_INFO("swap: read back %lu MiB from memory and %lu MiB from the file (%lu by faults), "
-             "%lu MiB no longer wanted; compressing %lu ms, decompressing %lu ms, writing %lu ms, "
-             "reading %lu ms; %lu pauses; passed over %lu, refused by the kernel %lu; file full "
-             "%lu times, %lu collected, no memory for a compressed chunk %lu times; failed: %lu "
-             "out, %lu in (last 0x%x)%s",
+             (unsigned long)((uint64_t)g_sw.sd.n * PAGE >> 20),
              (unsigned long)(g_st.in_z * kib >> 10), (unsigned long)(g_st.in_sd * kib >> 10),
-             (unsigned long)g_st.waits_in, (unsigned long)(g_st.dropped * kib >> 10),
+             (unsigned long)g_st.waits_in);
+    O2N_INFO("swap: ms compressing %lu, decompressing %lu, writing %lu, reading %lu; %lu pauses; "
+             "%lu MiB no longer wanted",
              (unsigned long)ms(g_st.pack_ns), (unsigned long)ms(g_st.unpack_ns),
              (unsigned long)ms(g_st.write_ns), (unsigned long)ms(g_st.read_ns),
-             (unsigned long)g_st.pauses, (unsigned long)g_st.kept, (unsigned long)g_st.refused,
-             (unsigned long)g_st.full, (unsigned long)g_st.gc, (unsigned long)g_st.z_nomem,
-             (unsigned long)g_st.failed_out, (unsigned long)g_st.failed_in, g_st.last_rc,
-             final ? "; final" : "");
+             (unsigned long)g_st.pauses, (unsigned long)(g_st.dropped * kib >> 10));
+    O2N_INFO("swap: passed over %lu, refused by the kernel %lu, file full %lu, collected %lu, "
+             "no memory for a compressed chunk %lu; failed %lu out, %lu in (last 0x%x)%s",
+             (unsigned long)g_st.kept, (unsigned long)g_st.refused, (unsigned long)g_st.full,
+             (unsigned long)g_st.gc, (unsigned long)g_st.z_nomem, (unsigned long)g_st.failed_out,
+             (unsigned long)g_st.failed_in, g_st.last_rc, final ? "; final" : "");
 }
