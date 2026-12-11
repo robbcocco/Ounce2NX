@@ -7,7 +7,7 @@ Everything from the title's start to the game's stop.
 | `boot.c` | Boot sequence, cleanup on failure, supervisor loop, final report |
 | `selftest.c` | Self-test of the rewrite, map and gate path on synthetic code |
 | `rewrite.c` | Cortex-A57 rewriter: in-place rewrites and per-site stubs |
-| `layout.c` | Arena layout: modules in load order, then the patch area |
+| `layout.c` | Arena layout: modules in load order, each followed by its rewrite stubs, then the patch area |
 | `loader.c` | Own process handle, heap sizing, permissions, unmapping |
 | `gate.c`, `gate_asm.s` | SVC gate: trampoline, dispatcher, real-SVC table, game entry |
 | `ipc.c`, `iface.c` | Service trace, Switch 2 command handling, local objects and their tables |
