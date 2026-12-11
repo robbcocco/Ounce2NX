@@ -9,27 +9,30 @@
  * data than a Switch 1 has memory (Mewgenics holds about 3.8 GiB of graphics
  * at once).
  *
- * The swap thread does all of it:
+ * Three runtime threads do it:
  *
- *  - out: below SWAP_LOW free (or while game threads wait for memory) it
- *    takes the chunks it first saw mapped longest ago (one read back counts
- *    as new), passing over those in NVN pools, those an SVC in flight names,
- *    chunks with holes and what is not plain memory (these count as new
- *    too). With the game paused (o2n_reclaim_paused) it
+ *  - out (the swap thread): below SWAP_LOW free (or while game threads wait
+ *    for memory) it takes the chunks it first saw mapped longest ago (one
+ *    read back counts as new), passing over those in NVN pools, those an
+ *    SVC in flight names, chunks with holes and what is not plain memory
+ *    (these count as new too). With the game paused (o2n_reclaim_paused) it
  *    makes each read-only, copies it, marks it swapped and unmapped and
  *    unmaps it. A chunk whose unmap the kernel refuses (locked for IPC,
  *    mapped for a device) stays. With the game running again it compresses
- *    the copies (LZ4) into the compressed range below the runtime's side
- *    range ([lazy_zpool, lazy_side), o2n/gate.h), mapping only the 4 KiB
- *    pages each needs. A chunk that does not get smaller goes to the file
- *    as it is.
- *  - on: past O2N_SWAP_RAM_MIB of compressed chunks it writes those that
- *    went out first to the file, still compressed, and unmaps them.
- *  - in: a fault on a swapped chunk (commit_asm.s) or o2n_commit_range on
- *    one (an SVC's buffer, an NVN pool) asks for it; the thread decompresses
- *    it (reading it from the file first if it is there), then, with the game
- *    paused, maps it, copies it in and marks it mapped, so no thread sees it
- *    half filled.
+ *    the copies (LZ4), half of them on the compressing helper meanwhile,
+ *    into the compressed range below the runtime's side range ([lazy_zpool,
+ *    lazy_side), o2n/gate.h), mapping only the 4 KiB pages each needs. A
+ *    chunk that does not get smaller goes to the file as it is.
+ *  - on (the file thread): past O2N_SWAP_RAM_MIB of compressed chunks it
+ *    writes those that went out first to the file, still compressed, and
+ *    unmaps them, while the swap thread goes on with the game's faults.
+ *  - in (the swap thread): a fault on a swapped chunk (commit_asm.s) or
+ *    o2n_commit_range on one (an SVC's buffer, an NVN pool) asks for it;
+ *    the thread decompresses it (reading it from the file first if it is
+ *    there) with the swapped chunks after it that went out with it, while
+ *    there is room to spare (the game reads on where it read), then, with
+ *    the game paused, maps them, copies them in and marks them mapped, so
+ *    no thread sees one half filled.
  *
  * A zero fill over a swapped chunk, or a chunk the NVN code drops, leaves it
  * no longer swapped (its content is not wanted); its memory and its place in
