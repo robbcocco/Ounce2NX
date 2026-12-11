@@ -97,6 +97,7 @@ static struct {
     uint64_t z_bytes; /* the compressed size of z_out */
     uint64_t z_peak;
     uint64_t in_z, in_sd, waits_in, dropped, refused, kept, gc, full, z_nomem;
+    uint64_t z_nosave, z_noroom, z_norun; /* why chunks went to the file as they were */
     uint64_t failed_out, failed_in, pauses;
     uint64_t room_asked, room_failed; /* o2n_swap_room: calls that waited, and in vain */
     uint64_t pack_ns, unpack_ns, write_ns, read_ns;
@@ -236,10 +237,19 @@ typedef struct {
     bool mapped;
 } ZBatch;
 
+/* The run for a whole batch, or a shorter one when the range is too
+   fragmented for that (the chunks that find no room then go to the file). */
 static void zb_take(ZBatch *z)
 {
+    z->at = NONE;
     uint32_t n = SWAP_BATCH * g_sw.chunk_pages;
-    z->at = g_sw.zbase ? runs_take(&g_sw.z, n) : NONE;
+    for (; g_sw.zbase && n >= g_sw.chunk_pages && z->at == NONE; n /= 2) {
+        z->at = runs_take(&g_sw.z, n);
+    }
+    if (g_sw.zbase && z->at == NONE) {
+        g_st.z_norun++;
+    }
+    n *= 2; /* the loop halved it once more */
     z->cur = z->at;
     z->end = z->at == NONE ? NONE : z->at + n;
     z->mapped = false;
@@ -253,6 +263,7 @@ static void zb_map(ZBatch *z, uint32_t chunks)
         return;
     }
     uint32_t end = z->at + chunks * g_sw.chunk_pages;
+    end = end < z->end ? end : z->end;
     runs_mark(&g_sw.z, end, z->end - end, false);
     z->end = end;
     if (!chunks) {
@@ -280,6 +291,11 @@ static bool zb_put(ZBatch *z, uint64_t idx, const uint8_t *src)
     long zl = o2n_lz4_compress(src, g_sw.chunk, (uint8_t *)(uintptr_t)z_addr(z->cur), cap);
     g_st.pack_ns += armTicksToNs(armGetSystemTick() - t0);
     if (zl <= 0) {
+        if (cap < g_sw.chunk - PAGE) {
+            g_st.z_noroom++;
+        } else {
+            g_st.z_nosave++;
+        }
         return false;
     }
     uint32_t p = pages_of((uint32_t)zl);
@@ -1070,4 +1086,8 @@ void o2n_swap_log_status(bool final)
              (unsigned long)g_st.kept, (unsigned long)g_st.refused, (unsigned long)g_st.full,
              (unsigned long)g_st.gc, (unsigned long)g_st.z_nomem, (unsigned long)g_st.failed_out,
              (unsigned long)g_st.failed_in, g_st.last_rc, final ? "; final" : "");
+    O2N_INFO("swap: to the file as they were: %lu chunks that did not shrink, %lu with no room "
+             "left in their batch's run; %lu batches with no run in the compressed range",
+             (unsigned long)g_st.z_nosave, (unsigned long)g_st.z_noroom,
+             (unsigned long)g_st.z_norun);
 }

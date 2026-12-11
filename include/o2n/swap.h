@@ -44,8 +44,9 @@
 /* FAT32 holds files of less than 4 GiB. */
 #define O2N_SWAP_MIB_MAX 4032u
 /* The address range kept for compressed chunks, and the memory they may
-   take before they go on to the file. */
-#define O2N_SWAP_ZPOOL_SIZE (2048ull << 20)
+   take before they go on to the file. The range is four times that: chunks
+   read back leave holes in it, and a batch wants a run of 2 MiB. */
+#define O2N_SWAP_ZPOOL_SIZE (4096ull << 20)
 #define O2N_SWAP_RAM_MIB 1024u
 
 /* Launcher thread, after lazy memory and the reclaim are set up (before the
