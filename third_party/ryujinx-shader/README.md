@@ -162,6 +162,11 @@ Marked `Ounce2NX:` in the code.
   had such accesses. The runtime's warning about unaligned buffers named
   shaders with known offsets only, which are right at any address, and is
   gone.
+- `StructuredIr/InstructionInfo.cs`: `TextureQuerySize` allows three
+  signed integer operands. A bindless `TXQ` lowered to separate pool
+  indices passes the texture index and sampler index before the mip level.
+  The GLSL generator consumes both indices before reading the mip level,
+  which previously ran past the two entries in the operand type table.
 
 ## How it is used
 
