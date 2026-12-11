@@ -153,8 +153,8 @@ int o2n_rewrite_classify(uint32_t i, const O2nRewriteOptions *opt)
     if ((i & 0xFFFFFBE0u) == 0xDAC143E0u) { /* XPACI, XPACD */
         return O2N_SITE_NOP;
     }
-    if ((i & 0xFFE0FC00u) == 0x9AC03000u) { /* PACGA: result is data, not a pointer */
-        return O2N_SITE_UNSUPPORTED;
+    if ((i & 0xFFE0FC00u) == 0x9AC03000u) { /* PACGA: a code over data, rewritten in place */
+        return O2N_SITE_RET_PAC;
     }
     if ((i & 0xFF200400u) == 0xF8200400u) { /* LDRAA, LDRAB */
         return O2N_SITE_UNSUPPORTED;
@@ -222,6 +222,14 @@ uint32_t o2n_rewrite_inplace(uint32_t i)
     if ((i & 0xFEDFF800u) == 0xD61F0800u) {
         unsigned rn = (i >> 5) & 31;
         return ((i >> 21) & 1 ? 0xD63F0000u : 0xD61F0000u) | (rn << 5);
+    }
+    if ((i & 0xFFE0FC00u) == 0x9AC03000u) {
+        /* PACGA Xd, Xn, Xm -> MOV Xd, #0. The code is only ever compared
+           with another computed the same way (the SDK's setjmp stores one
+           over the saved registers and longjmp checks it), so any value
+           that depends on nothing else will do; zero is what the
+           instruction writes to the low half anyway. */
+        return e_movz(true, i & 31, 0);
     }
     if (is_lse_amo(i)) { /* LDAPR{,B,H} -> LDAR{,B,H} */
         unsigned sz = i >> 30, rn = (i >> 5) & 31, rt = i & 31;
