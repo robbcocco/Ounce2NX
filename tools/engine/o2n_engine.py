@@ -2242,6 +2242,32 @@ def file_hash(path):
     return h.hexdigest()
 
 
+# The preceding bundled extractor used its file hash as the stamp (LF or CRLF).
+EXTRACT_FORMAT_1 = (
+    "5f11bfe26809a86400c81adc720487f6b9fb6372",
+    "3b46e9a8b8ce62abfbe302a8540d5338ff1a99dd",
+)
+
+
+def extractor_identity(path):
+    bundled = os.path.join(REPO, "tools", "shaders", "o2n_shextract.py")
+    if os.path.normcase(os.path.abspath(path)) == os.path.normcase(bundled):
+        # Read the format without loading the extractor's optional dependencies.
+        with contextlib.suppress(OSError), open(path, "rb") as f:
+            version = re.search(rb"^EXTRACT_FORMAT = (\d+)\r?$", f.read(), re.M)
+            if version:
+                return {"extract_format": int(version[1])}
+    return {"extractor": file_hash(path)}
+
+
+def same_extractor(had, want):
+    if "extract_format" not in want:
+        return had.get("extractor") == want["extractor"]
+    return had.get("extract_format") == want["extract_format"] or (
+        "extract_format" not in had and want["extract_format"] == 1 and
+        had.get("extractor") in EXTRACT_FORMAT_1)
+
+
 def have_modules(info):
     _, _, mdir = dump_paths(info)
     return os.path.isdir(mdir) and any(is_module(n) for n in os.listdir(mdir))
@@ -2689,13 +2715,15 @@ def summary_skipped(path):
     return out
 
 
+def shader_job_options():
+    jobs = os.environ.get("O2N_SHADER_JOBS", "").strip()
+    return ["-j", str(int(jobs))] if jobs.isdecimal() and int(jobs) > 0 else []
+
+
 def build_options():
     """The front end's shader build settings as o2n_shbuild.py options: a
     value that is unset or not a positive number leaves its default."""
-    out = []
-    jobs = os.environ.get("O2N_SHADER_JOBS", "").strip()
-    if jobs.isdigit() and int(jobs) > 0:
-        out += ["-j", str(int(jobs))]
+    out = shader_job_options()
     mem = os.environ.get("O2N_SHADER_MEM_GIB", "").strip()
     try:
         if mem and float(mem) > 0:
@@ -2757,12 +2785,12 @@ def cmd_job_run(args):
             vpy = sys.executable
         # The extraction is kept while the dump, its modules and the
         # extractor are the same.
-        want = {"dump": stamp, "extractor": file_hash(extract)}
+        want = {"dump": stamp, **extractor_identity(extract)}
         stamp_file = os.path.join(extract_dir, "stamp.json")
         try:
             with open(stamp_file) as f:
                 had = json.load(f)
-            kept = (isinstance(had, dict) and had.get("extractor") == want["extractor"] and
+            kept = (isinstance(had, dict) and same_extractor(had, want) and
                     same_dump(had.get("dump"), info) and
                     os.path.isfile(os.path.join(extract_dir, "summary.txt")))
         except (OSError, ValueError):
@@ -2778,7 +2806,8 @@ def cmd_job_run(args):
         else:
             if os.path.isfile(stamp_file):
                 os.unlink(stamp_file)
-            run_tool(folder, "extract", [vpy, "-I", extract, exefs, romfs, extract_dir])
+            run_tool(folder, "extract", [vpy, "-I", extract] + shader_job_options() +
+                     [exefs, romfs, extract_dir])
             with open(stamp_file + ".tmp", "w") as f:
                 json.dump(want, f)
             os.replace(stamp_file + ".tmp", stamp_file)

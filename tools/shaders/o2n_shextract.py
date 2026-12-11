@@ -57,13 +57,19 @@ import hashlib
 import mmap
 import os
 import re
+import shutil
 import struct
 import sys
+import tempfile
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import o2n_cra  # noqa: E402
+
+# Bump when extraction changes its output format, keys or bytes.
+EXTRACT_FORMAT = 1
+IDRK_SPLIT_MIN_BYTES = 64 << 20
 
 CTL_MAGIC = bytes.fromhex("34127698")
 GLSLC_MAGIC = b"\x91\x68\x86\x19"
@@ -366,13 +372,33 @@ def idrk_data(d, a, b, flags, head=0):
     return b"".join(out)
 
 
-def idrk_shaders(path, label, found):
+def idrk_shaders(path, label, found, entries=None):
     """KTGL keeps its shaders in G2S containers ('_S2G') and system resources
     ('_DOK') of GLSLC outputs; only those entries are inflated."""
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-        for a, b, flags in idrk_entries(d):
+        for a, b, flags in idrk_entries(d) if entries is None else entries:
             if idrk_data(d, a, b, flags, 4) in (b"_S2G", b"_DOK"):
                 glslc_shaders(idrk_data(d, a, b, flags), "%s#IDRK@%#x" % (label, a), found)
+
+
+def idrk_ranges(path, size, workers):
+    """Contiguous runs of entries, weighted by their stored lengths."""
+    if workers < 2 or size < IDRK_SPLIT_MIN_BYTES:
+        return []
+    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+        entries = list(idrk_entries(d))
+    total = sum(b - a for a, b, _ in entries)
+    target = max(1, (total + workers - 1) // workers)
+    start, weight = 0, 0
+    ranges = []
+    for i, (a, b, _) in enumerate(entries, 1):
+        weight += b - a
+        if weight >= target:
+            ranges.append((entries[start:i], weight))
+            start, weight = i, 0
+    if start < len(entries):
+        ranges.append((entries[start:], weight))
+    return ranges if len(ranges) > 1 else []
 
 
 def kt_gz(d):
@@ -474,14 +500,13 @@ def nso_image(path):
 
 
 def scan_file(job):
-    """(label, part file name, {key: (stage, offset, ...)}, skipped, programs)
-    for one file, or a range of a CRA archive's files; its shaders are in
-    <out>/parts/<part>."""
-    n, path, label, cra, out = job
-    part = "%d.bin" % n
-    found = Found(os.path.join(out, "parts", part))
+    """Scan one file or a CRA/IDRK range into its own part."""
+    path, label, cra, entries, part = job
+    found = Found(part)
     try:
-        if cra is not None:
+        if entries is not None:
+            idrk_shaders(path, label, found, entries)
+        elif cra is not None:
             cra_shaders(path, label.split("[", 1)[0], cra, found)
         else:
             scan_one(path, label, found)
@@ -492,7 +517,77 @@ def scan_file(job):
         raise RuntimeError("%s: %s" % (label, e)) from None
     finally:
         found.close()
-    return label, part, found.index, found.skipped, found.programs
+    return found.index, found.skipped, found.programs
+
+
+def merge_idrk_parts(path, ranges):
+    """Rebuild the archive's original part, keeping the first copy of each key."""
+    found = {}
+    if not any(index for _, index in ranges):
+        return found
+    with open(path, "wb") as part:
+        for src, index in ranges:
+            if not index:
+                continue
+            with open(src, "rb") as f:
+                if found.keys().isdisjoint(index):
+                    base = part.tell()
+                    shutil.copyfileobj(f, part)
+                    for k, (st, off, nctl, ncode, where) in index.items():
+                        found[k] = st, base + off, nctl, ncode, where
+                    continue
+                for k, (st, off, nctl, ncode, where) in index.items():
+                    if k not in found:
+                        found[k] = st, part.tell(), nctl, ncode, where
+                        f.seek(off)
+                        part.write(f.read(nctl + ncode))
+    return found
+
+
+def scan_jobs(jobs, parts, scratch, workers, skipped, programs):
+    """Schedule by range weight, then merge in the original file and entry order."""
+    tasks = []
+    for i, (path, label, cra, size, ranges) in enumerate(jobs):
+        if ranges:
+            for j, (entries, weight) in enumerate(ranges):
+                tmp = os.path.join(scratch, "%d-%d.bin" % (i, j))
+                tasks.append((i, j, weight, (path, label, None, entries, tmp)))
+        else:
+            part = os.path.join(parts, "%d.bin" % i)
+            tasks.append((i, 0, size, (path, label, cra, None, part)))
+    # Main goes first. A large range starts early without changing the original
+    # job numbers that identify parts and determine first-copy precedence.
+    tasks[1:] = sorted(tasks[1:], key=lambda t: -t[2])
+    results = {}
+    with cf.ProcessPoolExecutor(workers) as ex:
+        futures = {ex.submit(scan_file, task): (i, j, task[1], task[4])
+                   for i, j, _, task in tasks}
+        for done, fu in enumerate(cf.as_completed(futures), 1):
+            i, j, label, path = futures[fu]
+            try:
+                index, sk, progs = fu.result()
+            except RuntimeError as e:
+                ex.shutdown(wait=False, cancel_futures=True)
+                sys.exit("o2n_shextract: %s" % e)
+            results[i, j] = path, index, sk
+            programs.update(progs)
+            if jobs[i][4]:
+                label = "%s (range %d/%d)" % (label, j + 1, len(jobs[i][4]))
+            print("o2n_shextract: %d/%d files, %s: %d shader(s)" % (
+                done, len(tasks), label, len(index)), flush=True)
+    for i, (_, label, _, _, ranges) in enumerate(jobs):
+        part = "%d.bin" % i
+        if ranges:
+            pieces = []
+            for j in range(len(ranges)):
+                path, index, sk = results[i, j]
+                skipped.update(sk)
+                pieces.append((path, index))
+            index = merge_idrk_parts(os.path.join(parts, part), pieces)
+        else:
+            _, index, sk = results[i, 0]
+            skipped.update(sk)
+        yield label, part, index
 
 
 # --- Shin'en's SHN! shader files ---------------------------------------------------
@@ -699,15 +794,15 @@ def main():
     files.sort()
     # The indexes of LINKDATA archives are read with their archive.
     indexes = {linkdata_index(p) for p, _ in files} - {None}
-    jobs = [(main_nso, "main", None, 0)]
-    jobs += [(n, "nro:" + os.path.basename(n), None, os.path.getsize(n)) for n in nros]
+    jobs = [(main_nso, "main", None, 0, ())]
+    jobs += [(n, "nro:" + os.path.basename(n), None, os.path.getsize(n), ()) for n in nros]
     skipped = collections.Counter()
     for p, r in files:
         if p in indexes:
             continue
         with open(p, "rb") as f:
-            head = f.read(4)
-        if head == o2n_cra.MAGIC:
+            head = f.read(8)
+        if head[:4] == o2n_cra.MAGIC:
             cj = cra_jobs(p, r, nros)
             if cj is None:
                 skipped["CRA archive with no module that holds its file table"] += 1
@@ -715,9 +810,11 @@ def main():
                       "start the game once on the console, then copy the modules it saved "
                       "with scripts/sdftp.py pull-modules <profile>" % r, file=sys.stderr)
             else:
-                jobs += cj
+                jobs += [(*job, ()) for job in cj]
             continue
-        jobs.append((p, r, None, os.path.getsize(p)))
+        size = os.path.getsize(p)
+        ranges = idrk_ranges(p, size, jobs_n) if head in (IDRK, PDRK) else ()
+        jobs.append((p, r, None, size, ranges))
     # Largest first, so one long file does not run alone at the end.
     jobs[1:] = sorted(jobs[1:], key=lambda j: -j[3])
     parts = os.path.join(out, "parts")
@@ -727,33 +824,18 @@ def main():
     keys = {}
     per_src = collections.Counter()
     conflicts = []
-    results = {}
     programs = set()
-    with cf.ProcessPoolExecutor(jobs_n) as ex:
-        futures = [ex.submit(scan_file, (n, p, label, cra, out))
-                   for n, (p, label, cra, _size) in enumerate(jobs)]
-        for done, fu in enumerate(cf.as_completed(futures), 1):
-            try:
-                label, part, index, sk, progs = fu.result()
-            except RuntimeError as e:
-                ex.shutdown(wait=False, cancel_futures=True)
-                sys.exit("o2n_shextract: %s" % e)
-            results[label] = (part, index)
-            skipped.update(sk)
-            programs |= progs
-            print("o2n_shextract: %d/%d files, %s: %d shader(s)" % (done, len(jobs), label,
-                                                                   len(index)), flush=True)
     # Keys in job order (main, then the RomFS by size), the first copy kept.
-    for _p, label, _cra, _size in jobs:
-        part, index = results[label]
-        for k, (st, off, nctl, ncode, where) in index.items():
-            if k in keys:
-                if keys[k][1] != st:
-                    conflicts.append("%s: stage %s at %s, %s at %s" % (
-                        k, keys[k][1], keys[k][6], st, where))
-                continue
-            keys[k] = (k, st, part, off, nctl, ncode, where)
-            per_src[label.split("[", 1)[0]] += 1
+    with tempfile.TemporaryDirectory(prefix=".idrk-", dir=out) as scratch:
+        for label, part, index in scan_jobs(jobs, parts, scratch, jobs_n, skipped, programs):
+            for k, (st, off, nctl, ncode, where) in index.items():
+                if k in keys:
+                    if keys[k][1] != st:
+                        conflicts.append("%s: stage %s at %s, %s at %s" % (
+                            k, keys[k][1], keys[k][6], st, where))
+                    continue
+                keys[k] = (k, st, part, off, nctl, ncode, where)
+                per_src[label.split("[", 1)[0]] += 1
     with open(os.path.join(out, "shaders.tsv"), "w") as f:
         f.write("key\tstage\tpart\toffset\tcontrol\tcode\tsource\n")
         for k in sorted(keys):
