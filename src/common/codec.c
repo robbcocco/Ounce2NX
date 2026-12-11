@@ -99,7 +99,7 @@ long o2n_lz4_compress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap)
     for (size_t i = 0; i < (1u << LZ4C_HASH_BITS); i++) {
         tab[i] = LZ4C_NONE;
     }
-    size_t ip = 0, anchor = 0;
+    size_t ip = 0, anchor = 0, misses = 0;
     uint8_t *op = dst, *oend = dst + cap;
     /* A match starts at least 12 bytes before the end and ends at least 5
        before it (the format's last literals). */
@@ -110,15 +110,28 @@ long o2n_lz4_compress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap)
         uint32_t ref = tab[h];
         tab[h] = (uint32_t)ip;
         if (ref == LZ4C_NONE || rd32(src + ref) != v) {
-            ip++;
+            /* Longer steps the longer nothing matches (as LZ4 does): data
+               that does not compress goes by quickly. */
+            ip += 1 + (misses++ >> 6);
             continue;
         }
+        misses = 0;
         size_t r = ref;
         while (ip > anchor && r > 0 && src[ip - 1] == src[r - 1]) {
             ip--;
             r--;
         }
         size_t len = 4;
+        while (ip + len + 8 <= mlimit) {
+            uint64_t a, b;
+            __builtin_memcpy(&a, src + ip + len, 8);
+            __builtin_memcpy(&b, src + r + len, 8);
+            if (a != b) {
+                len += (size_t)__builtin_ctzll(a ^ b) / 8; /* little-endian */
+                break;
+            }
+            len += 8;
+        }
         while (ip + len < mlimit && src[ip + len] == src[r + len]) {
             len++;
         }
