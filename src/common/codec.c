@@ -59,12 +59,101 @@ long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t 
             return -1;
         }
         const uint8_t *m = op - off;
-        /* Overlapping copies are the RLE case; copy byte by byte. */
-        for (size_t i = 0; i < mlen; i++) {
-            op[i] = m[i];
+        if (off >= mlen) {
+            o2n_memcpy(op, m, mlen);
+        } else {
+            /* Overlapping copies are the RLE case; copy byte by byte. */
+            for (size_t i = 0; i < mlen; i++) {
+                op[i] = m[i];
+            }
         }
         op += mlen;
     }
+    return (long)(op - dst);
+}
+
+static uint32_t rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* A length's extra bytes after a nibble of 15. */
+static uint8_t *put_len(uint8_t *op, size_t len)
+{
+    for (; len >= 255; len -= 255) {
+        *op++ = 255;
+    }
+    *op++ = (uint8_t)len;
+    return op;
+}
+
+#define LZ4C_HASH_BITS 12
+#define LZ4C_NONE UINT32_MAX
+
+long o2n_lz4_compress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap)
+{
+    if (n > 65536) {
+        return -1;
+    }
+    uint32_t tab[1u << LZ4C_HASH_BITS];
+    for (size_t i = 0; i < (1u << LZ4C_HASH_BITS); i++) {
+        tab[i] = LZ4C_NONE;
+    }
+    size_t ip = 0, anchor = 0;
+    uint8_t *op = dst, *oend = dst + cap;
+    /* A match starts at least 12 bytes before the end and ends at least 5
+       before it (the format's last literals). */
+    size_t limit = n >= 13 ? n - 12 : 0, mlimit = n >= 5 ? n - 5 : 0;
+    while (ip < limit) {
+        uint32_t v = rd32(src + ip);
+        uint32_t h = (v * 2654435761u) >> (32 - LZ4C_HASH_BITS);
+        uint32_t ref = tab[h];
+        tab[h] = (uint32_t)ip;
+        if (ref == LZ4C_NONE || rd32(src + ref) != v) {
+            ip++;
+            continue;
+        }
+        size_t r = ref;
+        while (ip > anchor && r > 0 && src[ip - 1] == src[r - 1]) {
+            ip--;
+            r--;
+        }
+        size_t len = 4;
+        while (ip + len < mlimit && src[ip + len] == src[r + len]) {
+            len++;
+        }
+        size_t lit = ip - anchor;
+        if ((size_t)(oend - op) < 1 + lit / 255 + 1 + lit + 2 + (len - 4) / 255 + 1) {
+            return -1;
+        }
+        uint8_t *token = op++;
+        *token = (uint8_t)((lit >= 15 ? 15 : lit) << 4);
+        if (lit >= 15) {
+            op = put_len(op, lit - 15);
+        }
+        o2n_memcpy(op, src + anchor, lit);
+        op += lit;
+        size_t off = ip - r;
+        *op++ = (uint8_t)off;
+        *op++ = (uint8_t)(off >> 8);
+        size_t ml = len - 4;
+        *token |= (uint8_t)(ml >= 15 ? 15 : ml);
+        if (ml >= 15) {
+            op = put_len(op, ml - 15);
+        }
+        ip += len;
+        anchor = ip;
+    }
+    size_t lit = n - anchor;
+    if ((size_t)(oend - op) < 1 + lit / 255 + 1 + lit) {
+        return -1;
+    }
+    *op++ = (uint8_t)((lit >= 15 ? 15 : lit) << 4);
+    if (lit >= 15) {
+        op = put_len(op, lit - 15);
+    }
+    o2n_memcpy(op, src + anchor, lit);
+    op += lit;
     return (long)(op - dst);
 }
 

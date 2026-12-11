@@ -275,7 +275,9 @@ static void own_range(void)
     }
     uint64_t hi = alias + size;
     if (g_o2n_gate.lazy) {
-        hi = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side : g_o2n_gate.lazy_base;
+        hi = g_o2n_gate.lazy_zpool  ? g_o2n_gate.lazy_zpool
+             : g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side
+                                    : g_o2n_gate.lazy_base;
     }
     g_own_lo = (alias + OWN_CHUNK - 1) & ~(OWN_CHUNK - 1);
     g_own_hi = hi & ~(OWN_CHUNK - 1);
@@ -1243,6 +1245,9 @@ static bool own_self_test(void)
 
 void o2n_reclaim_own(void)
 {
+    /* Here rather than at the reclaim's start: the swap's range is kept
+       out of it (o2n_swap_start runs in between). */
+    own_range();
     if (!g_ready || !g_own_hi) {
         O2N_INFO("memory reclaim: the memory the game maps itself is not given back (reclaims "
                  "are off, or there is no range for it)");
@@ -1283,7 +1288,6 @@ bool o2n_reclaim_init(void)
         return false;
     }
     g_skip_words = words;
-    own_range();
     o2n_commit_set_holes(c, holes);
     if (!self_test()) {
         o2n_commit_set_holes(c, NULL);

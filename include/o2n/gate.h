@@ -88,10 +88,13 @@ typedef struct {
        [lazy_base, +lazy_cap) at the top of the alias region instead, and
        the alias region the game sees ends at lazy_base, or at lazy_side
        when the runtime keeps [lazy_side, lazy_base) for its own
-       svcMapPhysicalMemory mappings (memory it can give back whole). */
+       svcMapPhysicalMemory mappings (memory it can give back whole), or at
+       lazy_zpool when the swap keeps [lazy_zpool, lazy_side) for the chunks
+       it holds compressed (o2n/swap.h). */
     bool lazy;
     uint64_t lazy_base, lazy_cap;
     uint64_t lazy_side;   /* 0: no side range */
+    uint64_t lazy_zpool;  /* 0: no compressed chunks' range */
     uint64_t lazy_alias;  /* alias region start */
     uint64_t lazy_heap;   /* heap size the reported memory totals allow */
     uint64_t lazy_used7;  /* UsedMemorySize when lazy memory started, + headroom */

@@ -9,6 +9,11 @@
  * the input is malformed or would overflow dst. */
 long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstcap);
 
+/* Encodes n bytes (at most 64 KiB) as one raw LZ4 block, greedily with a
+ * small hash table (fast, not the smallest). Returns the bytes written, or
+ * -1 if they would not fit in cap. */
+long o2n_lz4_compress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap);
+
 /* A SHA-256 state. On the console the streaming functions below run on the
    CPU's SHA-256 instructions through libnx's context, kept in `room`
    (codec.c); elsewhere they use the portable state. */
