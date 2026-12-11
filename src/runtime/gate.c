@@ -860,11 +860,20 @@ static void lazy_ipc(uint32_t svc, const void *msg, size_t cap, bool user_buffer
    read or write for a thread blocked in an SVC (IPC buffers, the mutex word
    of a condition variable wait), and what the gate mapped for an SVC the
    thread has not entered yet. */
+/* IPC buffers kept per SVC in flight (more: the pass is refused). */
+#define INFLIGHT_BUFS 8
+
 typedef struct {
     uint64_t owner; /* the thread's TLS address; 0: free */
     uint32_t ready; /* svc and r are written */
     uint32_t svc;
     uint64_t r[8];
+    /* The buffers of the game's IPC request, as it sent it: the runtime may
+       send requests of its own from the thread's TLS before it answers this
+       one (a RomFS file it opens at its first read), and the TLS then names
+       other memory. INFLIGHT_BUFS + 1: more than fit. */
+    uint32_t nbuf;
+    uint64_t buf[INFLIGHT_BUFS][2];
 } Inflight;
 
 static Inflight g_inflight[O2N_GATE_MAX_THREADS];
@@ -883,6 +892,7 @@ static Inflight *inflight_claim(uint32_t n, const uint64_t *r)
                                         __ATOMIC_RELAXED)) {
             e->svc = n;
             o2n_memcpy(e->r, r, sizeof(e->r));
+            e->nbuf = 0;
             __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
             return e;
         }
@@ -898,6 +908,7 @@ static void inflight_release(Inflight *e)
         return;
     }
     __atomic_store_n(&e->ready, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&e->nbuf, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&e->owner, 0, __ATOMIC_RELEASE);
 }
 
@@ -939,6 +950,41 @@ static bool inflight_ipc(InflightWalk *w, uint64_t msg, uint64_t cap)
     }
     inflight_pointers(w, msg, cap < INFLIGHT_SCAN_MAX ? cap : INFLIGHT_SCAN_MAX);
     return true;
+}
+
+typedef struct {
+    Inflight *e;
+    uint32_t n;
+} InflightNote;
+
+static void inflight_note_range(void *ctx, uint64_t addr, uint64_t size)
+{
+    InflightNote *t = ctx;
+    if (t->n < INFLIGHT_BUFS) {
+        t->e->buf[t->n][0] = addr;
+        t->e->buf[t->n][1] = size;
+    }
+    t->n++;
+}
+
+/* The calling thread's SVC in flight: notes the buffers of the IPC request
+   at msg before the runtime may reuse the TLS for requests of its own. */
+static void inflight_note_ipc(const void *msg, size_t cap)
+{
+    uint64_t tls = (uint64_t)(uintptr_t)armGetTls();
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        Inflight *e = &g_inflight[i];
+        if (__atomic_load_n(&e->owner, __ATOMIC_ACQUIRE) != tls) {
+            continue;
+        }
+        InflightNote t = {e, 0};
+        if (o2n_ipc_buffers(msg, cap, inflight_note_range, &t) < 0) {
+            t.n = INFLIGHT_BUFS + 1;
+        }
+        __atomic_store_n(&e->nbuf, t.n > INFLIGHT_BUFS ? INFLIGHT_BUFS + 1 : t.n,
+                         __ATOMIC_RELEASE);
+        return;
+    }
 }
 
 /* Memory a runtime thread is about to hand to the kernel (ldr:ro's image and
@@ -1013,6 +1059,13 @@ bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx)
         }
         uint32_t n = e->svc;
         const uint64_t *r = e->r;
+        uint32_t nbuf = __atomic_load_n(&e->nbuf, __ATOMIC_ACQUIRE);
+        if (nbuf > INFLIGHT_BUFS) {
+            w.ok = false;
+        }
+        for (uint32_t j = 0; j < nbuf && j < INFLIGHT_BUFS; j++) {
+            inflight_buffer(&w, e->buf[j][0], e->buf[j][1]);
+        }
         for (size_t k = 0; k < O2N_ARRAY_SIZE(k_lazy_args); k++) {
             const LazyArg *a = &k_lazy_args[k];
             if (a->svc == n) {
@@ -1280,6 +1333,7 @@ static uint32_t runtime_send(void *ctx, uint32_t handle, void *msg, size_t cap)
 static void send_request(uint64_t *r, uint32_t svc, uint32_t handle, void *msg, size_t cap,
                          uint64_t site, uint64_t game_fp)
 {
+    inflight_note_ipc(msg, cap);
     if (g_o2n_gate.lazy) {
         lazy_ipc(svc, msg, cap, svc == 0x22);
     }
