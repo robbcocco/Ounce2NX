@@ -2442,8 +2442,10 @@ static uint32_t make_device(uint32_t origin, uint32_t depth)
    memory for the GPU. A refused block leaves what uses it on the stand-in
    (wrong pictures, and for a per-frame buffer a GPU timeout), while the
    game's heap grows slowly once loaded and the reclaim keeps giving zero
-   pages back, so this is kept small. */
+   pages back, so this is kept small. With a swap, game threads wait for it
+   when their memory runs out, and the map only keeps GPU_SWAP_HEADROOM. */
 #define GPU_MAP_HEADROOM (128ull << 20)
+#define GPU_SWAP_HEADROOM (32ull << 20)
 
 /* gpu_cached_pools (o2n/config.h). The Switch 2 NVN driver's
    nvnMemoryPoolFlushMappedRange and InvalidateMappedRange return at once
@@ -3056,15 +3058,19 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
             svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
         }
     }
-    /* Then the swap (o2n/swap.h): it takes chunks out until there is room,
-       for up to 2 s. Without it a game that loads faster than the swap
-       keeps up drew from the stand-in block (white flashes in Mewgenics'
-       loading). */
-    if (used + need + GPU_MAP_HEADROOM > total &&
-        o2n_swap_room(need + GPU_MAP_HEADROOM + (32ull << 20), 2000)) {
-        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-    }
+    /* Then the swap (o2n/swap.h): asked for room, and waited for (up to
+       2 s) only when even GPU_SWAP_HEADROOM would not be left. The map
+       goes ahead into the rest of the headroom: a game that loads faster
+       than the swap keeps up drew from the stand-in block, as white flashes
+       in Mewgenics' loading, and its threads wait for the swap anyway. */
     if (used + need + GPU_MAP_HEADROOM > total) {
+        bool tight = used + need + GPU_SWAP_HEADROOM > total;
+        if (o2n_swap_room(need + GPU_MAP_HEADROOM + (32ull << 20), tight ? 2000 : 0)) {
+            svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+        }
+    }
+    uint64_t keep = o2n_swap_active() ? GPU_SWAP_HEADROOM : GPU_MAP_HEADROOM;
+    if (used + need + keep > total) {
         if (!h->warned) {
             h->warned = true;
             O2N_ERR("NVN: memory pool %u: no room to map 0x%lx bytes at pool offset 0x%lx for "
@@ -3072,7 +3078,7 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
                     "what uses it is not drawn (logged once per pool)",
                     slot, (unsigned long)size, (unsigned long)(addr - (uint64_t)(uintptr_t)h->cpu),
                     (unsigned long)(need >> 20), (unsigned long)(used >> 20),
-                    (unsigned long)(total >> 20), (unsigned long)(GPU_MAP_HEADROOM >> 20));
+                    (unsigned long)(total >> 20), (unsigned long)(keep >> 20));
         }
         return k_fail;
     }

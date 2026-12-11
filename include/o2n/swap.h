@@ -58,9 +58,13 @@ bool o2n_swap_start(const char *path, uint32_t mib);
 
 /* A thread that needs bytes free (the NVN service before it maps GPU
    memory): has the swap thread take chunks out until that much is free,
-   waiting up to timeout_ms. True once it is free; false at once without a
-   swap. Any thread but the swap thread. */
+   waiting up to timeout_ms (0: asks and returns at once). True once it is
+   free; false at once without a swap. Any thread but the swap thread. */
 bool o2n_swap_room(uint64_t bytes, uint32_t timeout_ms);
+
+/* Whether the swap runs: game threads then wait for it when their memory
+   runs out, rather than fail. */
+bool o2n_swap_active(void);
 
 /* The status line (supervisor). */
 void o2n_swap_log_status(bool final);

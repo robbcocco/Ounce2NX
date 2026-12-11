@@ -711,6 +711,11 @@ static bool want_out(void)
     return g_sw.going;
 }
 
+bool o2n_swap_active(void)
+{
+    return g_sw.on;
+}
+
 bool o2n_swap_room(uint64_t bytes, uint32_t timeout_ms)
 {
     O2nCommit *c = &g_o2n_commit;
@@ -721,10 +726,6 @@ bool o2n_swap_room(uint64_t bytes, uint32_t timeout_ms)
         if (free_bytes() >= bytes) {
             return true;
         }
-        if (ms >= timeout_ms) {
-            __atomic_add_fetch(&g_st.room_failed, 1, __ATOMIC_RELAXED);
-            return false;
-        }
         uint64_t asked = __atomic_load_n(&g_sw.room, __ATOMIC_ACQUIRE);
         while (asked < bytes && !__atomic_compare_exchange_n(&g_sw.room, &asked, bytes, false,
                                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -734,6 +735,12 @@ bool o2n_swap_room(uint64_t bytes, uint32_t timeout_ms)
         }
         __atomic_add_fetch(&c->swap_bell, 1, __ATOMIC_ACQ_REL);
         svcSignalToAddress(&c->swap_bell, SignalType_Signal, 0, 1);
+        if (ms >= timeout_ms) {
+            if (timeout_ms) {
+                __atomic_add_fetch(&g_st.room_failed, 1, __ATOMIC_RELAXED);
+            }
+            return false;
+        }
         svcSleepThread(1000000);
     }
 }
