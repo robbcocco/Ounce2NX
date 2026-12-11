@@ -165,6 +165,18 @@ static void cleanup(void)
         }
         uint32_t self_rc;
         Handle self = o2n_loader_self(&self_rc);
+        for (uint32_t m = 0; m < g_b.lay.count; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            if (!ml->stub_size) {
+                continue;
+            }
+            rc = svcUnmapProcessCodeMemory(self, g_b.dst + ml->stub_offset,
+                                           g_b.src + ml->stub_offset, ml->stub_size);
+            if (R_FAILED(rc)) {
+                O2N_ERR("cleanup: unmap the stubs of %s: 0x%x", ml->name, rc);
+                g_b.heap = false;
+            }
+        }
         rc = svcUnmapProcessCodeMemory(self, g_b.dst + g_b.lay.patch_offset,
                                        g_b.src + g_b.lay.patch_offset, g_b.lay.patch_size);
         if (R_FAILED(rc)) {
@@ -1363,7 +1375,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     log_memory("before load");
     o2n_logfile_pump();
 
-    /* 4. Load into the arena source. */
+    /* 4. Load into the arena source. Each module's stubs go right after it
+       (o2n/layout.h), sized by its scan, which moves the modules after it
+       up: the heap grows as they are loaded. */
     g_b.extra = O2N_ALIGN_UP(modules_end, O2N_HEAP_ALIGN);
     rc = o2n_heap_set_extra(g_b.extra, &g_b.src);
     if (R_FAILED(rc)) {
@@ -1376,6 +1390,20 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     uint64_t patch_words = 0;
     for (uint32_t m = 0; m < g_b.lay.count; m++) {
         O2nModuleLayout *ml = &g_b.lay.mod[m];
+        /* modules_end: what is zeroed so far, as far as the modules reach. */
+        if (ml->offset + ml->size > modules_end) {
+            uint64_t grown = O2N_ALIGN_UP(ml->offset + ml->size, O2N_HEAP_ALIGN);
+            if (grown > g_b.extra) {
+                rc = o2n_heap_set_extra(grown, NULL);
+                if (R_FAILED(rc)) {
+                    FAIL("heap for 0x%lx bytes of modules: 0x%x", (unsigned long)grown, rc);
+                }
+                g_b.extra = grown;
+            }
+            memset((void *)(uintptr_t)(g_b.src + modules_end), 0,
+                   ml->offset + ml->size - modules_end);
+            modules_end = ml->offset + ml->size;
+        }
         size_t len;
         u64 t0 = armGetSystemTick();
         snprintf(path, sizeof(path), "%s/%s", g_b.dump.exefs, ml->name);
@@ -1405,7 +1433,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             FAIL("%s: %u instruction(s) the rewriter cannot translate; first %08x at text+0x%x",
                  ml->name, st.unsupported, st.first_unsupported_insn, st.first_unsupported_off);
         }
-        patch_words += st.patch_words;
+        o2n_layout_set_stubs(&g_b.lay, m, st.patch_words);
         o2n_logfile_pump();
     }
     patch_words += o2n_hook_reserve_words(g_o2n_gfx_hook_count);
@@ -1453,9 +1481,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                      (unsigned long)O2N_VIDEO_CAPTURE_BYTES);
         }
     }
-    O2N_INFO("arena 0x%lx bytes (patch area 0x%lx at +0x%lx), stack 0x%lx", (unsigned long)
-             g_b.lay.total_size, (unsigned long)g_b.lay.patch_size,
-             (unsigned long)g_b.lay.patch_offset, (unsigned long)g_b.stack_size);
+    uint64_t stub_bytes = 0;
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        stub_bytes += g_b.lay.mod[m].stub_size;
+    }
+    O2N_INFO("arena 0x%lx bytes (stubs 0x%lx beside the modules, patch area 0x%lx at +0x%lx), "
+             "stack 0x%lx",
+             (unsigned long)g_b.lay.total_size, (unsigned long)stub_bytes,
+             (unsigned long)g_b.lay.patch_size, (unsigned long)g_b.lay.patch_offset,
+             (unsigned long)g_b.stack_size);
 
     /* 5. Rewrite and map. */
     uint32_t self_rc;
@@ -1476,13 +1510,20 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             .patch_cap = g_b.lay.patch_size / 4,
             .patch_addr = g_b.dst + g_b.lay.patch_offset,
         };
+        size_t stub_used = 0;
         for (uint32_t m = 0; m < g_b.lay.count && wrc == 0; m++) {
             const O2nModuleLayout *ml = &g_b.lay.mod[m];
-            t.text = (uint32_t *)(uintptr_t)(g_b.src + ml->offset);
-            t.text_words = ml->hdr.seg[0].size / 4;
-            t.text_addr = g_b.dst + ml->offset;
+            O2nRewriteTarget mt = {
+                .text = (uint32_t *)(uintptr_t)(g_b.src + ml->offset),
+                .text_words = ml->hdr.seg[0].size / 4,
+                .text_addr = g_b.dst + ml->offset,
+                .patch = (uint32_t *)(uintptr_t)(g_b.src + ml->stub_offset),
+                .patch_cap = ml->stub_size / 4,
+                .patch_addr = g_b.dst + ml->stub_offset,
+            };
             O2nRewriteStats st;
-            wrc = o2n_rewrite_apply(&t, &g_b.opt, &st, rerr, sizeof(rerr));
+            wrc = o2n_rewrite_apply(&mt, &g_b.opt, &st, rerr, sizeof(rerr));
+            stub_used += mt.patch_used;
             if (wrc != 0) {
                 char tmp[160];
                 snprintf(tmp, sizeof(tmp), "%s: %s", ml->name, rerr);
@@ -1747,8 +1788,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         if (wrc != 0) {
             FAIL("rewrite: %s", rerr);
         }
-        O2N_INFO("rewrite done: %zu patch words used of %zu (rewrite+map %lu ms)", t.patch_used,
-                 t.patch_cap, (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
+        O2N_INFO("rewrite done: %zu stub words beside the modules, %zu patch words used of %zu "
+                 "(rewrite+map %lu ms)",
+                 stub_used, t.patch_used, t.patch_cap,
+                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
         o2n_logfile_pump();
         if (R_FAILED(rc)) {
             FAIL("MapProcessCodeMemory(0x%lx, 0x%lx bytes): 0x%x", (unsigned long)g_b.dst,
@@ -1771,6 +1814,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             FAIL("permissions for %s: 0x%x", ml->name, rc);
         }
         O2N_INFO("mapped %-8s at 0x%lx", ml->name, (unsigned long)(g_b.dst + ml->offset));
+        if (ml->stub_size) {
+            rc = svcSetProcessMemoryPermission(self, g_b.dst + ml->stub_offset, ml->stub_size,
+                                               Perm_Rx);
+            if (R_FAILED(rc)) {
+                FAIL("permissions for the stubs of %s: 0x%x", ml->name, rc);
+            }
+        }
     }
     o2n_logfile_pump();
     rc = svcSetProcessMemoryPermission(self, g_b.dst + g_b.lay.patch_offset, g_b.lay.patch_size,
@@ -2015,6 +2065,18 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     hid[2].start = o2n_heap_base();
     hid[2].end = hid[2].start + O2N_LAUNCHER_HEAP + g_b.extra;
     g_o2n_gate.hidden_count = 3;
+    /* The stubs beside each module, named after it. */
+    for (uint32_t m = 0; m < g_b.lay.count && g_o2n_gate.hidden_count < O2N_GATE_MAX_HIDDEN;
+         m++) {
+        const O2nModuleLayout *ml = &g_b.lay.mod[m];
+        if (!ml->stub_size) {
+            continue;
+        }
+        O2nGateModule *h = &hid[g_o2n_gate.hidden_count++];
+        o2n_snprintf(h->name, sizeof(h->name), "%.7s.st", ml->name);
+        h->start = g_b.dst + ml->stub_offset;
+        h->end = h->start + ml->stub_size;
+    }
     g_o2n_gate.cave_start = g_b.cave;
     g_o2n_gate.cave_end = g_b.cave + g_b.cave_size;
     g_o2n_gate.heap_base = o2n_heap_base();
