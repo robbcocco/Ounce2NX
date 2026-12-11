@@ -6,7 +6,8 @@
  *
  * What changes, and why:
  *
- *   ret_pac  RETAA/RETAB -> RET; BRAA/BLRAA/... -> BR/BLR       in place
+ *   ret_pac  RETAA/RETAB -> RET; BRAA/BLRAA/... -> BR/BLR;      in place
+ *            PACGA -> MOV Xd, #0
  *   nop      register forms of PAC, AUT and XPAC; STG (no writeback); SB -> NOP
  *   rcpc     LDAPR/LDAPRB/LDAPRH -> LDAR/LDARB/LDARH              in place
  *   lse      LD<op>/SWP/CAS (all sizes and orderings) -> LDXR/STXR stub

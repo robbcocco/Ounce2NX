@@ -42,6 +42,9 @@
  *     mov   x3, #0
  *     svc   #0x29
  *     stp   x0, x1, [x9, #56]
+ *     mov   x10, #1
+ *     pacga x10, x9, x9           ; 0 after the rewrite
+ *     str   x10, [x9, #72]
  *     ldp   x29, x30, [sp], #16
  *     retab
  */
@@ -49,7 +52,8 @@ static const uint32_t k_blob[] = {
     0xd503237f, 0xa9bf7bfd, 0xd28000a2, 0xf8e20003, 0xf9000403, 0xd28001e4, 0xd2800545,
     0xc8e4fc05, 0xf9000804, 0xf8bfc006, 0xf9000c06, 0xd53be027, 0xf9001007, 0xaa0003e9,
     0x52800421, 0x52800002, 0xd2800003, 0xd4000521, 0xa9028520, 0x52800001, 0x52900022,
-    0x72bfffe2, 0xd2800003, 0xd4000521, 0xa9038520, 0xa8c17bfd, 0xd65f0fff,
+    0x72bfffe2, 0xd2800003, 0xd4000521, 0xa9038520, 0xd280002a, 0x9ac9312a, 0xf900252a,
+    0xa8c17bfd, 0xd65f0fff,
 };
 
 #define PAGE 0x1000
@@ -187,6 +191,7 @@ int o2n_selftest(char *err, size_t errsz)
         {"scaled counter", mem[4] >= lo && mem[4] <= hi},
         {"gate answer (GetInfo 33)", mem[5] == 0 && mem[6] == 0x1000},
         {"kernel call (GetInfo CoreMask)", mem[7] == 0 && mem[8] == cores},
+        {"pacga rewrite", mem[9] == 0},
     };
     int bad = 0;
     for (size_t k = 0; k < O2N_ARRAY_SIZE(checks); k++) {
