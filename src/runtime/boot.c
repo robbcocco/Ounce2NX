@@ -13,6 +13,7 @@
 #include "o2n/diagfile.h"
 #include "o2n/fpsblock.h"
 #include "o2n/reclaim.h"
+#include "o2n/swap.h"
 #include "o2n/dump.h"
 #include "o2n/gate.h"
 #include "o2n/gamelog.h"
@@ -859,6 +860,7 @@ static void supervise(Handle game_thread)
             o2n_commit_log_status(false);
             o2n_gate_phys_status(false);
             o2n_reclaim_log_status(false);
+            o2n_swap_log_status(false);
             o2n_nvn_mem_status(false);
             o2n_nvn_pkg_status(false);
             o2n_stall_tick();
@@ -926,6 +928,7 @@ static void supervise(Handle game_thread)
     o2n_gate_phys_status(true);
     o2n_stall_final();
     o2n_reclaim_log_status(true);
+    o2n_swap_log_status(true);
     o2n_nvn_mem_status(true);
     o2n_nvn_pkg_status(true);
     o2n_logfile_pump();
@@ -2066,6 +2069,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             O2N_ERR("lazy memory is not available; the game gets the real heap");
         } else {
             o2n_reclaim_own();
+            /* The swap file in the game's folder (o2n/swap.h). */
+            char swap[O2N_PATH_MAX];
+            if (gi->swap_mib && snprintf(swap, sizeof(swap), "%s/%s/%s", O2N_GAMES_DIR, game,
+                                         O2N_SWAP_NAME) < (int)sizeof(swap)) {
+                o2n_swap_start(swap, gi->swap_mib);
+            }
         }
     } else {
         O2N_INFO("memory = real: the game gets the real heap");
