@@ -895,4 +895,4 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
 
 const uint32_t g_o2n_gfx_hook_count = O2N_ARRAY_SIZE(g_o2n_gfx_hooks);
 
-_Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= 64, "first-call bits are a uint64_t");
+_Static_assert(H_IMPLEMENTED <= 64, "first-call bits are a uint64_t");
