@@ -55,6 +55,7 @@ bool o2n_commit_init(O2nCommit *c, uint64_t base, uint64_t cap, uint32_t shift,
     c->swap_fault = 0;
     c->swap_bell = 0;
     c->swap_in = 0;
+    c->oom_tries = O2N_COMMIT_OOM_TRIES;
     return true;
 }
 
