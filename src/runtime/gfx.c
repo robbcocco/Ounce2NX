@@ -120,6 +120,12 @@ static void ring_bell(void)
 
 /* How long a caller polls for the service thread's answer before it blocks. */
 #define CALL_SPIN_NS 20000ULL
+/* A blocked caller looks at the clock at least this often. A longer gap
+   between two looks means the process was held, not that the service was
+   slow: the console slept (the screen went off when the player left it), and
+   the clock went on meanwhile. The deadline moves on by the gap. */
+#define CALL_LOOK_NS 100000000ULL
+#define CALL_HELD_NS 1000000000ULL
 
 /*
  * A caller that blocks in o2n_gfx_call gives up its core, which the console
@@ -207,10 +213,16 @@ uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeou
     u64 start = armGetSystemTick();
     u64 deadline = start + armNsToTicks((u64)timeout_ms * 1000000ULL);
     u64 spin_end = start + armNsToTicks(CALL_SPIN_NS);
+    u64 last = start, held = 0;
     bool blocked = boosted >= 0;
     uint32_t s;
     while ((s = __atomic_load_n(&g_mb.state, __ATOMIC_ACQUIRE)) != MB_DONE) {
         u64 now = armGetSystemTick();
+        if (now - last >= armNsToTicks(CALL_HELD_NS)) {
+            deadline += now - last;
+            held += now - last;
+        }
+        last = now;
         if (now >= deadline) {
             unboost_caller(boosted);
             /* The mailbox stays locked; waiters see the flag and give up. */
@@ -229,8 +241,14 @@ uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeou
             blocked = true;
             boosted = boost_caller();
         }
+        u64 wait = armTicksToNs(deadline - now);
         svcWaitForAddress(&g_mb.state, ArbitrationType_WaitIfEqual, (s32)s,
-                          (s64)armTicksToNs(deadline - now));
+                          (s64)(wait < CALL_LOOK_NS ? wait : CALL_LOOK_NS));
+    }
+    if (held) {
+        O2N_INFO("gfx: operation %u waited through %lu ms in which the process was held (the "
+                 "console asleep); its deadline moved on by that much",
+                 op, (unsigned long)(armTicksToNs(held) / 1000000ull));
     }
     unboost_caller(boosted);
     uint32_t rc = g_mb.result;
