@@ -31,6 +31,9 @@
    after SWAP_GIVE_UP (as the exception entry does). */
 #define SWAP_STEP_NS 200000ull
 #define SWAP_GIVE_UP_STEPS 150000u
+/* o2n_commit_range's callers wait for memory up to 30 s with a swap
+   (O2nCommit oom_tries, 5 ms each). */
+#define SWAP_OOM_TRIES 6000u
 #define SWAP_IDLE_NS (20ull * 1000000ull)
 /* The compressor keeps a 16 KiB table on the stack. */
 #define SWAP_STACK 0x10000
@@ -60,6 +63,7 @@ static struct {
     bool on;     /* the thread runs: chunks come back */
     bool sd_off; /* a write failed: nothing more goes to the file */
     bool going;  /* between SWAP_LOW and SWAP_HIGH: still going out */
+    bool urgent; /* game threads wait for memory, or under SWAP_LOW / 2 free */
     bool z_going; /* past O2N_SWAP_RAM_MIB, until Z_SLACK below it */
     FsFile file;
     uint64_t chunk; /* bytes */
@@ -98,6 +102,7 @@ static struct {
     uint64_t z_peak;
     uint64_t in_z, in_sd, waits_in, dropped, refused, kept, gc, full, z_nomem;
     uint64_t z_nosave, z_noroom, z_norun; /* why chunks went to the file as they were */
+    uint64_t z_stayed; /* chunks that did not shrink and stayed in memory */
     uint64_t failed_out, failed_in, pauses;
     uint64_t room_asked, room_failed; /* o2n_swap_room: calls that waited, and in vain */
     uint64_t pack_ns, unpack_ns, write_ns, read_ns;
@@ -278,12 +283,13 @@ static void zb_map(ZBatch *z, uint32_t chunks)
     z->mapped = true;
 }
 
-/* Compresses the chunk's copy into the batch's pages. False if it does not
-   save a page at least, or there are no pages. */
-static bool zb_put(ZBatch *z, uint64_t idx, const uint8_t *src)
+/* Compresses the chunk's copy into the batch's pages. 1 if it went there,
+   0 if it does not save a page at least, -1 if there are no pages (or too
+   few left in the run). */
+static int zb_put(ZBatch *z, uint64_t idx, const uint8_t *src)
 {
     if (!z->mapped) {
-        return false;
+        return -1;
     }
     uint64_t room = (uint64_t)(z->end - z->cur) * PAGE;
     uint64_t cap = g_sw.chunk - PAGE < room ? g_sw.chunk - PAGE : room;
@@ -293,10 +299,10 @@ static bool zb_put(ZBatch *z, uint64_t idx, const uint8_t *src)
     if (zl <= 0) {
         if (cap < g_sw.chunk - PAGE) {
             g_st.z_noroom++;
-        } else {
-            g_st.z_nosave++;
+            return -1;
         }
-        return false;
+        g_st.z_nosave++;
+        return 0;
     }
     uint32_t p = pages_of((uint32_t)zl);
     g_sw.z_at[idx] = z->cur;
@@ -307,7 +313,7 @@ static bool zb_put(ZBatch *z, uint64_t idx, const uint8_t *src)
         g_st.z_peak = g_sw.zbytes;
     }
     g_st.z_bytes += (uint64_t)zl;
-    return true;
+    return 1;
 }
 
 /* Gives back the pages left over. */
@@ -600,25 +606,34 @@ static uint32_t ram_out(void)
         z_drop(idx);
         sd_drop(idx);
         const uint8_t *src = g_sw.out_buf + (uint64_t)i * g_sw.chunk;
-        if (zb_put(&b.z, idx, src)) {
+        int put = zb_put(&b.z, idx, src);
+        if (put > 0) {
             g_st.z_out++;
             went++;
             continue;
         }
-        p[np++] = (Put){.idx = idx, .src = src, .len = 0, .i = i};
         b.back[i] = true;
+        if (put == 0 && !g_sw.urgent) {
+            /* It does not compress (a file the game read, still packed, which
+               it unpacks and frees soon): written to the file as it is at
+               16 MB/s it cost more than it gave. It stays, the youngest. */
+            g_st.z_stayed++;
+            continue;
+        }
+        p[np++] = (Put){.idx = idx, .src = src, .len = 0, .i = i};
     }
     zb_done(&b.z);
     sd_put(p, np);
-    bool back = false;
     for (uint32_t k = 0; k < np; k++) {
         if (p[k].ok) {
             b.back[p[k].i] = false;
             g_st.raw_out++;
             went++;
-        } else {
-            back = true;
         }
+    }
+    bool back = false;
+    for (uint32_t i = 0; i < b.n; i++) {
+        back |= b.back[i];
     }
     if (back) {
         o2n_reclaim_paused(false, back_paused, &b);
@@ -676,6 +691,7 @@ static bool want_out(void)
     } else if (left >= SWAP_HIGH) {
         g_sw.going = false;
     }
+    g_sw.urgent = waiting || asked || left < SWAP_LOW / 2;
     return g_sw.going;
 }
 
@@ -837,6 +853,7 @@ static void swap_in(uint64_t idx)
         }
         /* No memory to map it into: make some (in_buf holds it meanwhile). */
         g_sw.going = true;
+        g_sw.urgent = true;
         if (!ram_out()) {
             z_on();
         }
@@ -1042,6 +1059,9 @@ bool o2n_swap_start(const char *path, uint32_t mib)
         c->swap_in = NULL;
         return false;
     }
+    /* The swap makes room in the end: an SVC's buffer waits for it (a 44 MiB
+       RomFS read found too little in 2 s and the game stopped). */
+    c->oom_tries = SWAP_OOM_TRIES;
     O2N_INFO("swap: %s, %lu MiB%s in %lu ms; chunks of %lu KiB go out below %lu MiB free, "
              "compressed into 0x%lx+0x%lx up to %u MiB, then on to the file",
              path, (unsigned long)(size >> 20), made ? ", made" : "",
@@ -1086,8 +1106,8 @@ void o2n_swap_log_status(bool final)
              (unsigned long)g_st.kept, (unsigned long)g_st.refused, (unsigned long)g_st.full,
              (unsigned long)g_st.gc, (unsigned long)g_st.z_nomem, (unsigned long)g_st.failed_out,
              (unsigned long)g_st.failed_in, g_st.last_rc, final ? "; final" : "");
-    O2N_INFO("swap: to the file as they were: %lu chunks that did not shrink, %lu with no room "
-             "left in their batch's run; %lu batches with no run in the compressed range",
-             (unsigned long)g_st.z_nosave, (unsigned long)g_st.z_noroom,
-             (unsigned long)g_st.z_norun);
+    O2N_INFO("swap: %lu chunks did not shrink (%lu of them stayed in memory); to the file as "
+             "they were for want of room: %lu, and %lu batches with no run",
+             (unsigned long)g_st.z_nosave, (unsigned long)g_st.z_stayed,
+             (unsigned long)g_st.z_noroom, (unsigned long)g_st.z_norun);
 }

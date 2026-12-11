@@ -771,7 +771,7 @@ static void lazy_map(uint64_t addr, uint64_t size, uint32_t svc)
     /* Out of memory: ask the supervisor for a reclaim pass and try again, as
        the exception entry does (o2n/commit.h). This thread holds its
        in-flight slot, so the pass leaves its arguments alone. */
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES; t++) {
+    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < g_o2n_commit.oom_tries; t++) {
         __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_o2n_commit.oom_waits, 1, __ATOMIC_RELAXED);
         svcSleepThread((s64)O2N_COMMIT_OOM_WAIT_NS);
@@ -971,7 +971,7 @@ uint32_t o2n_gate_commit(uint64_t addr, uint64_t size)
     }
     uint64_t chunk = 0;
     uint32_t rc = o2n_commit_try_range(&g_o2n_commit, addr, size, &chunk);
-    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < O2N_COMMIT_OOM_TRIES; t++) {
+    for (uint32_t t = 0; o2n_commit_rc_waits(rc) && t < g_o2n_commit.oom_tries; t++) {
         __atomic_store_n(&g_o2n_commit.oom_want, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_o2n_commit.oom_waits, 1, __ATOMIC_RELAXED);
         svcSleepThread((s64)O2N_COMMIT_OOM_WAIT_NS);

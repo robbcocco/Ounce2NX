@@ -94,6 +94,10 @@ typedef struct {
     /* Reads a swapped chunk back (o2n_commit_try_range): 0 once it is
        mapped or no longer swapped, else the result that stopped it. */
     uint32_t (*swap_in)(uint64_t idx);
+    /* How many times o2n_commit_range's callers on game threads wait for
+       memory: O2N_COMMIT_OOM_TRIES, more with a swap, which always makes
+       room in the end. The exception entry keeps O2N_COMMIT_OOM_TRIES. */
+    uint32_t oom_tries;
     /* Pairs taken out of pcs by o2n_commit_window_pcs (no fault in a window),
        so that later ones find room; o2n_commit_top_pcs counts them too. */
     O2nCommitPc retired[O2N_COMMIT_TOP_PCS];
