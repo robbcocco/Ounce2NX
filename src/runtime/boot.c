@@ -19,6 +19,7 @@
 #include "o2n/gfx.h"
 #include "o2n/hook.h"
 #include "o2n/zerofill.h"
+#include "o2n/freedrop.h"
 #include "o2n/ipc.h"
 #include "o2n/layout.h"
 #include "o2n/loader.h"
@@ -1414,6 +1415,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     patch_words += o2n_hook_reserve_words(O2N_GAME_LOG_MAX);
     patch_words += o2n_probe_reserve_words(O2N_PROBE_SLOTS);
     patch_words += o2n_hook_reserve_words(1); /* memset (o2n/zerofill.h) */
+    patch_words += o2n_hook_reserve_words(1); /* StandardAllocator::Free (o2n/freedrop.h) */
     /* The profile's code cave (o2n/patch.h), for every patch of module
        "cave" whether its option is on or not, and 16-byte alignment. */
     const uint32_t cave_bytes = o2n_cave_need(&gi->code, gi->patch, gi->patch_count);
@@ -1557,6 +1559,36 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 g_o2n_zero_fill.body = g_b.dst + ml->offset + off + 4;
                 O2N_INFO("%-8s memset hooked for zero fills of lazy memory", ml->name);
             }
+        }
+        /* The SDK allocator's Free, for frees of lazy memory (o2n/freedrop.h),
+           when game.ini asks for it (free_drop = on). */
+        for (uint32_t m = 0; m < g_b.lay.count && wrc == 0 && gi->free_drop; m++) {
+            const O2nModuleLayout *ml = &g_b.lay.mod[m];
+            if (strcmp(ml->name, "sdk") != 0) {
+                continue;
+            }
+            uint8_t *img = (uint8_t *)(uintptr_t)(g_b.src + ml->offset);
+            uint64_t off = o2n_hook_find(img, ml->size, &ml->hdr,
+                                         "_ZN2nn3mem17StandardAllocator4FreeEPv");
+            uint64_t size_of = o2n_hook_find(img, ml->size, &ml->hdr,
+                                             "_ZNK2nn3mem17StandardAllocator9GetSizeOfEPKv");
+            uint32_t first = off ? o2n_rd32(img + off) : 0;
+            if (!off || !size_of || !o2n_free_drop_entry_ok(first)) {
+                O2N_INFO("%-8s StandardAllocator Free/GetSizeOf missing, or Free begins with "
+                         "0x%08x: frees are not hooked",
+                         ml->name, first);
+                break;
+            }
+            char why[96];
+            if (!o2n_hook_install_at(img, ml->hdr.seg[0].size, g_b.dst + ml->offset, &t, off, 0,
+                                     (uint64_t)(uintptr_t)o2n_free_entry, why, sizeof(why))) {
+                o2n_snprintf(rerr, sizeof(rerr), "%s StandardAllocator::Free: %s", ml->name, why);
+                wrc = -1;
+                break;
+            }
+            g_o2n_free_drop.body = g_b.dst + ml->offset + off + 4;
+            g_o2n_free_drop.size_of = g_b.dst + ml->offset + size_of;
+            O2N_INFO("%-8s StandardAllocator::Free hooked for frees of lazy memory", ml->name);
         }
         /* The movie decoder (movie.c): all or nothing. */
         if (wrc == 0) {

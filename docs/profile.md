@@ -67,7 +67,9 @@ These go into the title (NSP). After a change, build and install it again.
 Everything else goes to the console in `game.ini` (`sdftp.py push-ini`, no
 new title needed):
 
-- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
+- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`, and
+  `free_drop = on` (with lazy memory: large blocks the game frees give
+  their memory back at once);
 - settings defaults: `render`, `dynamic_floor`, `texture_size` and the
   like, as in `config/settings.ini.example`;
 - patches, options, scene sizes, shader swaps and GPU switches.

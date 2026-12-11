@@ -17,6 +17,7 @@
 #include "o2n/reclaim.h"
 #include "o2n/util.h"
 #include "o2n/zerofill.h"
+#include "o2n/freedrop.h"
 
 void o2n_commit_test_regs(uint64_t addr);
 
@@ -317,6 +318,12 @@ bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift)
     } else if (g_o2n_zero_fill.body) {
         O2N_INFO("lazy memory: zero fills map what they clear (a fresh chunk did not read zero)");
     }
+    if (g_o2n_free_drop.body) {
+        __atomic_store_n(&g_o2n_free_drop.on, 1, __ATOMIC_RELEASE);
+        O2N_INFO("lazy memory: blocks of %lu KiB or more the game frees give back the chunks "
+                 "wholly inside them (StandardAllocator::Free hooked)",
+                 (unsigned long)((3ull << chunk_shift) >> 10));
+    }
     O2N_INFO("lazy memory: heap range 0x%lx+0x%lx (%lu MiB) reserved; the game sees an alias "
              "region of 0x%lx bytes",
              (unsigned long)base, (unsigned long)cap, (unsigned long)(cap >> 20),
@@ -429,6 +436,13 @@ void o2n_commit_log_status(bool final)
                  "(content no longer needed)",
                  (unsigned long)((skipped << c->shift) >> 20),
                  (unsigned long)((dropped << c->shift) >> 20));
+    }
+    uint64_t frees = __atomic_load_n(&g_o2n_free_drop.frees, __ATOMIC_RELAXED);
+    if (frees) {
+        O2N_INFO("lazy memory: %lu freed blocks gave back %lu MiB that was mapped",
+                 (unsigned long)frees,
+                 (unsigned long)((__atomic_load_n(&g_o2n_free_drop.chunks, __ATOMIC_RELAXED)
+                                  << c->shift) >> 20));
     }
     uint64_t waits = __atomic_load_n(&c->oom_waits, __ATOMIC_RELAXED);
     if (waits) {

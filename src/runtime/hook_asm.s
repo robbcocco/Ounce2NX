@@ -146,3 +146,29 @@ o2n_memset_orig:
     br   x16
 1:  ret
     .size o2n_memset_orig, . - o2n_memset_orig
+
+// nn::mem::StandardAllocator::Free(this, p), from its hook veneer
+// (include/o2n/freedrop.h): while the drop is on, o2n_free_drop(this, p)
+// first; then the original from its second instruction (its first, pacibsp,
+// is a no-op on the Switch 1). x16 and x17 are free at a function entry.
+    .global o2n_free_entry
+    .type o2n_free_entry, %function
+    .balign 16
+o2n_free_entry:
+    adrp x16, g_o2n_free_drop
+    add  x16, x16, :lo12:g_o2n_free_drop
+    ldr  w17, [x16, #8]         // on
+    cbz  w17, 1f
+    stp  x29, x30, [sp, #-0x30]!
+    mov  x29, sp
+    stp  x0, x1, [sp, #0x10]
+    str  x18, [sp, #0x20]
+    bl   o2n_free_drop
+    ldp  x0, x1, [sp, #0x10]
+    ldr  x18, [sp, #0x20]
+    ldp  x29, x30, [sp], #0x30
+    adrp x16, g_o2n_free_drop
+    add  x16, x16, :lo12:g_o2n_free_drop
+1:  ldr  x17, [x16]             // body
+    br   x17
+    .size o2n_free_entry, . - o2n_free_entry
