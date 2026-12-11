@@ -17,8 +17,9 @@
  * reclaim gives back when the process runs short (o2n/reclaim.h): a whole
  * chunk, or pages of one (the chunk is then marked as having holes, which
  * the exception entry and o2n_commit_range map again), and, with a swap file
- * (o2n/swap.h), chunks whose content went to the SD card: those are marked
- * swapped, and the exception entry and o2n_commit_range have them read back
+ * (o2n/swap.h), chunks whose content the swap keeps compressed or on the SD
+ * card: those are marked swapped, and the exception entry and
+ * o2n_commit_range have them read back
  * instead of mapping fresh ones. The state is one global
  * (g_o2n_commit) because the exception entry reads it by symbol; its layout
  * is shared with commit_asm.s. This file is portable and runs
@@ -80,8 +81,8 @@ typedef struct {
     uint32_t oom_want;  /* 0x860 */
     uint32_t oom_pad;   /* 0x864 */
     uint64_t oom_waits; /* 0x868 */
-    /* Swap (o2n/swap.h): one bit per chunk, set while its content is in the
-       swap file and it is unmapped (NULL: no swap). The exception entry puts
+    /* Swap (o2n/swap.h): one bit per chunk, set while the swap keeps its
+       content and it is unmapped (NULL: no swap). The exception entry puts
        the index + 1 of a swapped chunk it faults on in swap_fault, adds 1 to
        swap_bell and signals it (svcSignalToAddress), and waits until the
        chunk is mapped or no longer swapped. */

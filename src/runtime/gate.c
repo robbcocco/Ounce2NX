@@ -584,7 +584,10 @@ static bool lazy_info(uint32_t id, uint64_t *r, const char **note)
     uint64_t v;
     switch (id) {
     case 3: /* AliasRegionSize */
-        v = (g->lazy_side ? g->lazy_side : g->lazy_base) - g->lazy_alias;
+        v = (g->lazy_zpool  ? g->lazy_zpool
+             : g->lazy_side ? g->lazy_side
+                            : g->lazy_base) -
+            g->lazy_alias;
         break;
     case 4: /* HeapRegionAddress */
         v = g->lazy_base;

@@ -26,7 +26,8 @@ bool o2n_reclaim_init(void);
 /* With lazy memory: passes also give back all-zero 64 KiB chunks of the
    memory the game maps itself (o2n_gb_reclaim), after a boot self-test; a
    game that maps nothing itself is not touched by it. Launcher thread,
-   after o2n_reclaim_init. */
+   after o2n_reclaim_init and o2n_swap_start (the range it covers ends
+   below the swap's). */
 void o2n_reclaim_own(void);
 
 /* Supervisor thread, every poll: a pass when the free memory is below the

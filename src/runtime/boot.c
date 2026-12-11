@@ -2068,13 +2068,15 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         if (!o2n_commit_start((uint64_t)gi->lazy_heap_mib << 20, shift)) {
             O2N_ERR("lazy memory is not available; the game gets the real heap");
         } else {
-            o2n_reclaim_own();
-            /* The swap file in the game's folder (o2n/swap.h). */
+            /* The swap file in the game's folder (o2n/swap.h). Before the
+               own-memory reclaim: the swap keeps a range of the alias
+               region out of the game's memory. */
             char swap[O2N_PATH_MAX];
             if (gi->swap_mib && snprintf(swap, sizeof(swap), "%s/%s/%s", O2N_GAMES_DIR, game,
                                          O2N_SWAP_NAME) < (int)sizeof(swap)) {
                 o2n_swap_start(swap, gi->swap_mib);
             }
+            o2n_reclaim_own();
         }
     } else {
         O2N_INFO("memory = real: the game gets the real heap");
