@@ -311,6 +311,7 @@ typedef struct NvnRange {
     DkMemBlock mb;
     uint64_t gpu;
     bool image; /* has deko3d's image mappings (textures can use it) */
+    uint32_t flags; /* the deko3d flags it was asked for with (kept blocks, nvn_dk.c) */
     struct NvnXImg *ximg; /* else image mappings of the runtime's own, at the first texture */
     struct NvnRange *next;
 } NvnRange;
