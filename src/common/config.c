@@ -9,6 +9,7 @@
 
 #include "o2n/log.h"
 #include "o2n/util.h"
+#include "o2n/swap.h"
 
 _Static_assert(sizeof(((O2nGameInfo *)0)->bisect) / sizeof(uint64_t) == O2N_BISECT_MAX,
                "gpu_bisect list size");
@@ -1020,6 +1021,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         } else if (strcmp(key, "lazy_chunk_kib") == 0) {
             if (parse_u64(val, &u) && u >= 4 && u <= 2048 && (u & (u - 1)) == 0) {
                 gi->lazy_chunk_kib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "swap_mib") == 0) {
+            if (parse_u64(val, &u) && u <= O2N_SWAP_MIB_MAX) {
+                gi->swap_mib = (uint32_t)u;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }

@@ -51,6 +51,10 @@ bool o2n_commit_init(O2nCommit *c, uint64_t base, uint64_t cap, uint32_t shift,
     c->map = map;
     c->holes = 0;
     c->reclaimed = 0;
+    c->swapped = 0;
+    c->swap_fault = 0;
+    c->swap_bell = 0;
+    c->swap_in = 0;
     return true;
 }
 
@@ -89,6 +93,18 @@ static void mark_hole(O2nCommit *c, uint64_t idx)
 bool o2n_commit_has_holes(const O2nCommit *c, uint64_t addr)
 {
     return o2n_commit_inside(c, addr) && hole_set(c, (addr - c->base) >> c->shift);
+}
+
+static bool swapped_set(const O2nCommit *c, uint64_t idx)
+{
+    return c->swapped &&
+           ((__atomic_load_n(&c->swapped[idx / 64], __ATOMIC_ACQUIRE) >> (idx % 64)) & 1);
+}
+
+bool o2n_commit_take_swapped(const O2nCommit *c, uint64_t idx)
+{
+    uint64_t bit = 1ULL << (idx % 64);
+    return c->swapped && (__atomic_fetch_and(&c->swapped[idx / 64], ~bit, __ATOMIC_ACQ_REL) & bit);
 }
 
 bool o2n_commit_mark(O2nCommit *c, uint64_t idx)
@@ -141,6 +157,15 @@ uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64
     uint64_t last = (hi - 1 - c->base) >> c->shift;
     for (uint64_t idx = first; idx <= last; idx++) {
         uint64_t chunk = c->base + (idx << c->shift);
+        if (!bit_set(c, idx) && swapped_set(c, idx)) {
+            /* Read back first; a chunk no longer swapped meanwhile (a zero
+               fill) is mapped fresh below. */
+            uint32_t rc = c->swap_in ? c->swap_in(idx) : 0;
+            if (rc) {
+                *failed = chunk;
+                return rc;
+            }
+        }
         if (bit_set(c, idx)) {
             if (!hole_set(c, idx)) {
                 continue;
@@ -202,6 +227,7 @@ uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap)
     uint64_t bit = 1ULL << (idx % 64);
     uint64_t old = __atomic_fetch_and(&c->bitmap[idx / 64], ~bit, __ATOMIC_ACQ_REL);
     if (!(old & bit)) {
+        o2n_commit_take_swapped(c, idx); /* its content is not needed either */
         return 0;
     }
     uint64_t chunk = c->base + (idx << c->shift);
@@ -388,7 +414,13 @@ uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
     uint64_t run = 0, skipped = 0;
     bool in_run = false;
     for (uint64_t p = lo; p < hi; p += chunk) {
-        if (bit_set(c, (p - c->base) >> c->shift)) {
+        uint64_t idx = (p - c->base) >> c->shift;
+        if (!bit_set(c, idx)) {
+            /* A swapped chunk's content is zero from here on. Read back
+               meanwhile, it is mapped now, and filled below. */
+            o2n_commit_take_swapped(c, idx);
+        }
+        if (bit_set(c, idx)) {
             if (!in_run) {
                 run = p;
                 in_run = true;

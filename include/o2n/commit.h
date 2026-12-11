@@ -16,7 +16,10 @@
  * Mapped chunks stay mapped while the game runs, except all-zero memory a
  * reclaim gives back when the process runs short (o2n/reclaim.h): a whole
  * chunk, or pages of one (the chunk is then marked as having holes, which
- * the exception entry and o2n_commit_range map again). The state is one global
+ * the exception entry and o2n_commit_range map again), and, with a swap file
+ * (o2n/swap.h), chunks whose content went to the SD card: those are marked
+ * swapped, and the exception entry and o2n_commit_range have them read back
+ * instead of mapping fresh ones. The state is one global
  * (g_o2n_commit) because the exception entry reads it by symbol; its layout
  * is shared with commit_asm.s. This file is portable and runs
  * on game threads (no libc).
@@ -77,7 +80,19 @@ typedef struct {
     uint32_t oom_want;  /* 0x860 */
     uint32_t oom_pad;   /* 0x864 */
     uint64_t oom_waits; /* 0x868 */
+    /* Swap (o2n/swap.h): one bit per chunk, set while its content is in the
+       swap file and it is unmapped (NULL: no swap). The exception entry puts
+       the index + 1 of a swapped chunk it faults on in swap_fault, adds 1 to
+       swap_bell and signals it (svcSignalToAddress), and waits until the
+       chunk is mapped or no longer swapped. */
+    uint64_t *swapped;   /* 0x870 */
+    uint64_t swap_fault; /* 0x878 */
+    uint32_t swap_bell;  /* 0x880 */
+    uint32_t swap_pad;   /* 0x884 */
     /* C only. */
+    /* Reads a swapped chunk back (o2n_commit_try_range): 0 once it is
+       mapped or no longer swapped, else the result that stopped it. */
+    uint32_t (*swap_in)(uint64_t idx);
     /* Pairs taken out of pcs by o2n_commit_window_pcs (no fault in a window),
        so that later ones find room; o2n_commit_top_pcs counts them too. */
     O2nCommitPc retired[O2N_COMMIT_TOP_PCS];
@@ -116,6 +131,9 @@ _Static_assert(offsetof(O2nCommit, pcs) == 0x60, "commit_asm.s");
 _Static_assert(sizeof(O2nCommitPc) == 32, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, oom_want) == 0x860, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, oom_waits) == 0x868, "commit_asm.s");
+_Static_assert(offsetof(O2nCommit, swapped) == 0x870, "commit_asm.s");
+_Static_assert(offsetof(O2nCommit, swap_fault) == 0x878, "commit_asm.s");
+_Static_assert(offsetof(O2nCommit, swap_bell) == 0x880, "commit_asm.s");
 
 extern O2nCommit g_o2n_commit;
 
@@ -183,18 +201,24 @@ int32_t o2n_commit_zero_pages(const O2nCommit *c, uint64_t addr, uint32_t page,
    for the parts that must be written, which are the partial chunks at either
    end, the runs of mapped chunks, or the whole range when it is not inside
    [base, base + limit) or covers no whole chunk. Returns the chunks left
-   alone. Reads the bitmap only; game-thread safe. */
+   alone; a swapped one among them is no longer swapped (its content is zero
+   now). Game-thread safe. */
 typedef void (*O2nCommitFillFn)(void *ctx, uint64_t addr, uint64_t size);
 uint64_t o2n_commit_zero_fill(const O2nCommit *c, uint64_t addr, uint64_t size,
                               O2nCommitFillFn fill, void *ctx);
 
 /* Gives back the mapped chunk at addr (any address in it) whose content is
    no longer needed: marks it unmapped, then unmaps it; a later touch maps a
-   fresh, zero chunk. Returns 0 (also when it was not mapped), or the unmap's
+   fresh, zero chunk. Returns 0 (also when it was not mapped; a swapped one
+   is then no longer swapped), or the unmap's
    result (it then stays marked mapped). If another thread marked it again
    meanwhile, it is mapped again (with c->map). The caller makes sure nothing
    uses the chunk: a write between the steps is lost. */
 uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap);
+
+/* Clears chunk idx's swapped bit; true if this call cleared it (its content
+   in the swap file is then not wanted any more). */
+bool o2n_commit_take_swapped(const O2nCommit *c, uint64_t idx);
 
 /* The kernel maps and unmaps memory in pages of this size. */
 #define O2N_COMMIT_PAGE 0x1000u

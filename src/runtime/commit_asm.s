@@ -27,6 +27,12 @@
  *    that range (a reclaim's read-only moment) and a translation fault in a
  *    chunk whose bit is clear (mapped again by another thread meanwhile)
  *    are retried like the lazy heap's repeats;
+ *  - a translation fault in a chunk marked swapped (o2n/swap.h) asks the
+ *    swap thread to read it back (swap_fault, swap_bell, svcSignalToAddress)
+ *    and sleeps in steps of 200 us until the chunk is marked mapped (then
+ *    resumes) or is no longer swapped (then maps a fresh one as below); after
+ *    30 s it goes to the crash path. The swap thread never faults on game
+ *    memory, so waiting here, in the one user exception slot, is safe;
  *  - a data abort at o2n_safe_all_zero's load resumes at its fix-up, which
  *    returns -1 (diagnostics read memory the game owns: a buffer in an IPC
  *    request is NotMapped until the reply, kern_k_page_table_base.cpp);
@@ -67,6 +73,10 @@
 #define C_PCS        0x60
 #define C_OOM_WANT   0x860
 #define C_OOM_WAITS  0x868
+#define C_SWAPPED    0x870
+#define C_SWAP_FAULT 0x878
+#define C_SWAP_BELL  0x880
+#define SWAP_STEP_NS 200000          /* 200 us */
 #define OOM_TRIES    400             /* O2N_COMMIT_OOM_TRIES */
 #define RC_NOMEM     0xd001          /* O2N_COMMIT_RC_NOMEM; RC_LIMIT is 0x10801 */
 #define REPEAT_FAST  8               /* resumed at once */
@@ -272,7 +282,74 @@ __wrap___libnx_exception_entry:
     str     w5, [x4, #C_GAVE_UP]
     b       99f                     /* given up (the give-back path below retries here too) */
 
-10: lsl     x6, x8, x7
+10: ldr     x5, [x4, #C_SWAPPED]
+    cbz     x5, 50f
+    lsr     x6, x8, #6
+    ldr     x5, [x5, x6, lsl #3]
+    lsr     x5, x5, x8
+    tbz     x5, #0, 50f
+    sub     sp, sp, #0x70           /* x0, x1, x9..x17, the chunk index, waits */
+    stp     x0, x1, [sp, #0x00]
+    stp     x9, x10, [sp, #0x10]
+    stp     x11, x12, [sp, #0x20]
+    stp     x13, x14, [sp, #0x30]
+    stp     x15, x16, [sp, #0x40]
+    stp     x17, x8, [sp, #0x50]
+    str     xzr, [sp, #0x60]
+51: add     x5, x8, #1
+    str     x5, [x4, #C_SWAP_FAULT]
+    add     x0, x4, #C_SWAP_BELL
+52: ldxr    w6, [x0]
+    add     w6, w6, #1
+    stxr    w7, w6, [x0]
+    cbnz    w7, 52b
+    mov     w1, #0                  /* SignalType_Signal */
+    mov     w2, #0
+    mov     w3, #1                  /* the swap thread */
+    svc     #0x35                   /* SignalToAddress: clears x8..x17 */
+53: movz    x0, #(SWAP_STEP_NS & 0xffff)
+    movk    x0, #(SWAP_STEP_NS >> 16), lsl #16
+    svc     #0x0B                   /* SleepThread */
+    load_state x4
+    ldr     x8, [sp, #0x58]
+    lsr     x6, x8, #6
+    ldr     x5, [x4, #C_BITMAP]
+    ldr     x5, [x5, x6, lsl #3]
+    lsr     x5, x5, x8
+    tbnz    x5, #0, 55f             /* read back and mapped: resume */
+    ldr     x5, [x4, #C_SWAPPED]
+    ldr     x5, [x5, x6, lsl #3]
+    lsr     x5, x5, x8
+    tbz     x5, #0, 56f             /* no longer swapped (a zero fill): map a fresh one */
+    ldr     x6, [sp, #0x60]
+    add     x6, x6, #1
+    str     x6, [sp, #0x60]
+    movz    x7, #(150000 & 0xffff)  /* 30 s */
+    movk    x7, #(150000 >> 16), lsl #16
+    cmp     x6, x7
+    b.hs    57f
+    tst     x6, #63                 /* ring again every 64 steps */
+    b.ne    53b
+    b       51b
+55: mov     w6, #0
+    b       58f
+56: mov     w6, #1
+    b       58f
+57: mov     w6, #2
+58: ldp     x0, x1, [sp, #0x00]     /* the SVC returns cleared x8..x17 */
+    ldp     x9, x10, [sp, #0x10]
+    ldp     x11, x12, [sp, #0x20]
+    ldp     x13, x14, [sp, #0x30]
+    ldp     x15, x16, [sp, #0x40]
+    ldp     x17, x8, [sp, #0x50]
+    add     sp, sp, #0x70
+    cbz     w6, 7b                  /* resume */
+    cmp     w6, #2
+    b.eq    99f
+    load_state x4
+    ldr     x3, [x4, #C_BASE]
+    ldr     w7, [x4, #C_SHIFT]
+50: lsl     x6, x8, x7
     add     x2, x3, x6              /* chunk address */
     mov     x3, #1
     lsl     x3, x3, x7              /* chunk size */

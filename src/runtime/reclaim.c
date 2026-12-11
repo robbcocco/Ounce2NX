@@ -585,6 +585,11 @@ static int plain_all_zero(const void *p, size_t n)
 
 static const O2nReclaimOps k_ops = {plain, protect, o2n_commit_svc_unmap, plain_all_zero};
 
+const O2nReclaimOps *o2n_reclaim_ops(void)
+{
+    return &k_ops;
+}
+
 /* With the game paused (batch): gives back the data finalized pools left
    (o2n/giveback.h O2nGbKeep), oldest first from run *next, until want is met
    or the time is up. A run a live pool covers or an SVC names stays noted;
@@ -649,6 +654,99 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
     return more;
 }
 
+/* The game's threads, paused for a batch. */
+typedef struct {
+    uint32_t handles[O2N_GATE_MAX_THREADS];
+    bool paused[O2N_GATE_MAX_THREADS];
+    uint32_t n;
+    u64 t0;
+} Paused;
+
+/* Takes the pause lock and pauses every game thread. Returns false if one
+   could not be paused safely (resume_game still undoes the rest). */
+static bool pause_game(Paused *p)
+{
+    p->n = o2n_gate_threads(p->handles, O2N_GATE_MAX_THREADS);
+    bool ok = true;
+    u64 self = 0;
+    svcGetThreadId(&self, CUR_THREAD_HANDLE);
+    o2n_pause_lock();
+    p->t0 = armGetSystemTick();
+    for (uint32_t i = 0; i < p->n; i++) {
+        u64 tid = 0;
+        p->paused[i] = false;
+        if (R_SUCCEEDED(svcGetThreadId(&tid, p->handles[i])) && tid == self) {
+            g_stat.last_rc = 0xffffffff; /* a game thread cannot pause the game */
+            ok = false;
+            continue;
+        }
+        Result rc = svcSetThreadActivity(p->handles[i], ThreadActivity_Paused);
+        p->paused[i] = R_SUCCEEDED(rc);
+        if (p->paused[i] || rc == KERNELRESULT(InvalidHandle)) {
+            continue; /* a closed handle: the thread exited */
+        }
+        /* A thread that has exited (its handle is signalled) cannot be
+           paused, and does not run; anything else (a thread not started yet,
+           or paused by someone else) stops the pass. */
+        s32 idx = -1;
+        if (R_FAILED(svcWaitSynchronization(&idx, &p->handles[i], 1, 0))) {
+            g_stat.last_rc = rc;
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+static void resume_game(Paused *p)
+{
+    for (uint32_t i = 0; i < p->n; i++) {
+        if (p->paused[i]) {
+            svcSetThreadActivity(p->handles[i], ThreadActivity_Runnable);
+        }
+    }
+    uint64_t ns = armTicksToNs(armGetSystemTick() - p->t0);
+    o2n_pause_unlock();
+    __atomic_add_fetch(&g_stat.pause_ns_total, ns, __ATOMIC_RELAXED);
+    if (ns > g_stat.pause_ns_max) {
+        g_stat.pause_ns_max = ns;
+    }
+}
+
+/* With the game paused: the chunks of NVN pools and of the ranges SVCs in
+   flight name, in g_skip. False if an SVC in flight could not be read. */
+static bool fresh_skips(void)
+{
+    memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
+    o2n_nvn_pool_spans(skip_range, NULL);
+    g_nheld_own = 0;
+    g_held_full = false;
+    if (!o2n_gate_inflight(held_range, NULL)) {
+        g_stat.refused++;
+        return false;
+    }
+    return true;
+}
+
+bool o2n_reclaim_paused(bool skips, void (*fn)(void *ctx), void *ctx)
+{
+    if (!g_ready) {
+        return false;
+    }
+    Paused p;
+    bool ok = pause_game(&p) && (!skips || fresh_skips());
+    if (ok) {
+        g_stat.pauses++;
+        fn(ctx);
+    }
+    resume_game(&p);
+    return ok;
+}
+
+bool o2n_reclaim_skipped(uint64_t addr)
+{
+    return skipped(addr);
+}
+
 /* One pause: the game's threads stopped, the runs from *next on reclaimed
    until the time is up or want is met (kept: the data finalized pools left
    instead, 1 without the reused runs and 2 with them, *more as kept_batch
@@ -657,46 +755,12 @@ static int kept_batch(uint32_t *next, uint64_t want, uint64_t *got, u64 t0, uint
 static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_ns, int kept,
                   int *more)
 {
-    uint32_t handles[O2N_GATE_MAX_THREADS];
-    bool paused[O2N_GATE_MAX_THREADS];
-    uint32_t n = o2n_gate_threads(handles, O2N_GATE_MAX_THREADS);
-    bool ok = true;
-    u64 self = 0;
-    svcGetThreadId(&self, CUR_THREAD_HANDLE);
-    o2n_pause_lock();
-    u64 t0 = armGetSystemTick();
-    for (uint32_t i = 0; i < n; i++) {
-        u64 tid = 0;
-        paused[i] = false;
-        if (R_SUCCEEDED(svcGetThreadId(&tid, handles[i])) && tid == self) {
-            g_stat.last_rc = 0xffffffff; /* a game thread cannot pause the game */
-            ok = false;
-            continue;
-        }
-        Result rc = svcSetThreadActivity(handles[i], ThreadActivity_Paused);
-        paused[i] = R_SUCCEEDED(rc);
-        if (paused[i] || rc == KERNELRESULT(InvalidHandle)) {
-            continue; /* a closed handle: the thread exited */
-        }
-        /* A thread that has exited (its handle is signalled) cannot be
-           paused, and does not run; anything else (a thread not started yet,
-           or paused by someone else) stops the pass. */
-        s32 idx = -1;
-        if (R_FAILED(svcWaitSynchronization(&idx, &handles[i], 1, 0))) {
-            g_stat.last_rc = rc;
-            ok = false;
-        }
-    }
+    Paused p;
+    bool ok = pause_game(&p);
+    u64 t0 = p.t0;
     bool own_ok = false;
     if (ok) {
-        memset(g_skip, 0, g_skip_words * sizeof(uint64_t));
-        o2n_nvn_pool_spans(skip_range, NULL);
-        g_nheld_own = 0;
-        g_held_full = false;
-        if (!o2n_gate_inflight(held_range, NULL)) {
-            g_stat.refused++;
-            ok = false;
-        }
+        ok = fresh_skips();
         /* The pools as they are now, for the own runs (sorted, no lock). */
         own_ok = ok && g_own_on && !g_held_full && own_spans();
     }
@@ -767,17 +831,7 @@ static bool batch(uint32_t *next, uint64_t want, uint64_t *got, uint64_t pause_n
             }
         }
     }
-    for (uint32_t i = 0; i < n; i++) {
-        if (paused[i]) {
-            svcSetThreadActivity(handles[i], ThreadActivity_Runnable);
-        }
-    }
-    uint64_t ns = armTicksToNs(armGetSystemTick() - t0);
-    o2n_pause_unlock();
-    __atomic_add_fetch(&g_stat.pause_ns_total, ns, __ATOMIC_RELAXED);
-    if (ns > g_stat.pause_ns_max) {
-        g_stat.pause_ns_max = ns;
-    }
+    resume_game(&p);
     return ok;
 }
 
