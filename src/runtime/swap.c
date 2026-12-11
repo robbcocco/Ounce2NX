@@ -44,14 +44,14 @@
 /* Compressed chunks are kept in pages of this size (the kernel's step for
    svcMapPhysicalMemory), and placed in the file likewise. */
 #define PAGE 0x1000u
-/* Once past O2N_SWAP_RAM_MIB, compressed chunks go on to the file until
-   this much below it. */
+/* Once past the compressed memory's cap (ram_cap), compressed chunks go on
+   to the file until this much below it. */
 #define Z_SLACK (64ull << 20)
 /* The file thread writes at most this much at once, and before each piece
    waits up to WRITE_YIELD_NS while the swap thread reads the file or a
    game thread waits for a chunk: those reads do not queue behind a long
-   write on the SD card. Not while compressed chunks are far past
-   O2N_SWAP_RAM_MIB, or the swap thread asked for room. */
+   write on the SD card. Not while compressed chunks are far past ram_cap,
+   or the swap thread asked for room. */
 #define WRITE_PIECE (256u << 10)
 #define WRITE_YIELD_NS (20ull * 1000000ull)
 /* Places of chunks no longer swapped are looked for at most this often
@@ -77,7 +77,8 @@ static struct {
     bool sd_off; /* a write failed: nothing more goes to the file */
     bool going;  /* between SWAP_LOW and SWAP_HIGH: still going out */
     bool urgent; /* game threads wait for memory, or under SWAP_LOW / 2 free */
-    bool z_going; /* past O2N_SWAP_RAM_MIB, until Z_SLACK below it */
+    bool z_going; /* past ram_cap, until Z_SLACK below it */
+    uint64_t ram_cap; /* bytes of compressed chunks kept in memory (game.ini swap_ram_mib) */
     FsFile file;
     uint64_t chunk; /* bytes */
     uint32_t chunk_pages;
@@ -117,7 +118,7 @@ static struct {
     Mutex lock;
     uint64_t busy[SWAP_AHEAD]; /* index + 1 of chunks being read back: their places stay */
     uint32_t on_bell;          /* rung when compressed chunks pile up */
-    bool on_now;               /* the swap thread wants room: move on below O2N_SWAP_RAM_MIB too */
+    bool on_now;               /* the swap thread wants room: move on below ram_cap too */
     uint32_t reading;          /* the swap thread reads chunks back (the file thread yields) */
     Semaphore z_go, z_done;    /* the helper's job, and its end */
     struct ZJob *zjob;
@@ -132,6 +133,10 @@ static struct {
     uint64_t z_peak;
     uint64_t in_z, in_sd, waits_in, dropped, refused, kept, gc, full, z_nomem;
     uint64_t ahead; /* chunks read back with another (SWAP_AHEAD) */
+    /* Chunks a fault read back, by the batches out since they went out (up
+       to 64, 256, 1024, more): how soon what goes out is wanted again. */
+    uint64_t back_after[4];
+    uint64_t sd_reads; /* reads of the file */
     uint64_t z_nosave, z_noroom, z_norun; /* why chunks went to the file as they were */
     uint64_t z_stayed; /* chunks that did not shrink and stayed in memory */
     uint64_t failed_out, failed_in, pauses;
@@ -820,7 +825,7 @@ static uint32_t ram_out(void)
     }
     zb_done(&b.job[0].z);
     zb_done(&b.job[1].z);
-    bool pile = g_sw.zbytes > ((uint64_t)O2N_SWAP_RAM_MIB << 20);
+    bool pile = g_sw.zbytes > g_sw.ram_cap;
     mutexUnlock(&g_sw.lock);
     if (pile) {
         on_ring();
@@ -868,7 +873,7 @@ static uint32_t z_on(bool urgent)
                      .from = __atomic_load_n(&g_sw.z_at[idx[k]], __ATOMIC_RELAXED),
                      .born = __atomic_load_n(&g_sw.born[idx[k]], __ATOMIC_RELAXED)};
     }
-    uint64_t far = ((uint64_t)O2N_SWAP_RAM_MIB << 20) + 2 * Z_SLACK;
+    uint64_t far = g_sw.ram_cap + 2 * Z_SLACK;
     sd_write(p, n, g_sw.on_buf, true, !urgent && g_sw.zbytes <= far);
     uint32_t went = 0;
     for (uint32_t k = 0; k < n; k++) {
@@ -935,7 +940,7 @@ bool o2n_swap_room(uint64_t bytes, uint32_t timeout_ms)
 
 static bool want_on(void)
 {
-    uint64_t cap = (uint64_t)O2N_SWAP_RAM_MIB << 20;
+    uint64_t cap = g_sw.ram_cap;
     if (g_sw.zbytes > cap) {
         g_sw.z_going = true;
     } else if (g_sw.zbytes + Z_SLACK <= cap) {
@@ -1033,6 +1038,7 @@ static const char *fetch(InJob *j, const Place *pl)
         Result rc = fsFileRead(&g_sw.file, (s64)pl[k].sd_at * PAGE, g_sw.z_buf, want,
                                FsReadOption_None, &got);
         g_st.read_ns += armTicksToNs(armGetSystemTick() - t0);
+        g_st.sd_reads++;
         if (R_FAILED(rc) || got != want) {
             g_st.last_rc = R_FAILED(rc) ? rc : 0xffffffffu;
             if (k == 0) {
@@ -1124,8 +1130,8 @@ static void swap_in(uint64_t idx)
         g_sw.going = true;
         g_sw.urgent = true;
         if (!ram_out()) {
-            /* The file thread moves compressed chunks on, below
-               O2N_SWAP_RAM_MIB too: their pages give room. */
+            /* The file thread moves compressed chunks on, below ram_cap
+               too: their pages give room. */
             uint64_t moved = __atomic_load_n(&g_st.z_on, __ATOMIC_ACQUIRE);
             __atomic_store_n(&g_sw.on_now, true, __ATOMIC_RELEASE);
             on_ring();
@@ -1152,6 +1158,10 @@ static void swap_in(uint64_t idx)
         }
         z_drop(j.idx[k]);
         sd_drop(j.idx[k]);
+        if (k == 0) {
+            uint32_t d = g_sw.epoch - g_sw.born[j.idx[k]];
+            g_st.back_after[d <= 64 ? 0 : d <= 256 ? 1 : d <= 1024 ? 2 : 3]++;
+        }
         g_sw.born[j.idx[k]] = g_sw.epoch;
         if (pl[k].z_at != NONE) {
             g_st.in_z++;
@@ -1232,7 +1242,7 @@ static void swap_main(void *arg)
     }
 }
 
-/* The file thread: compressed chunks on to the file past O2N_SWAP_RAM_MIB,
+/* The file thread: compressed chunks on to the file past ram_cap,
    while the swap thread goes on with the game's faults. */
 static void on_main(void *arg)
 {
@@ -1313,7 +1323,7 @@ static void zpool_start(void)
     g_o2n_gate.lazy_zpool = base;
 }
 
-bool o2n_swap_start(const char *path, uint32_t mib)
+bool o2n_swap_start(const char *path, uint32_t mib, uint32_t ram_mib)
 {
     O2nCommit *c = &g_o2n_commit;
     if (!mib) {
@@ -1326,6 +1336,10 @@ bool o2n_swap_start(const char *path, uint32_t mib)
     if (mib > O2N_SWAP_MIB_MAX) {
         mib = O2N_SWAP_MIB_MAX;
     }
+    if (ram_mib < O2N_SWAP_RAM_MIB_MIN || ram_mib > O2N_SWAP_RAM_MIB_MAX) {
+        ram_mib = O2N_SWAP_RAM_MIB_DEFAULT;
+    }
+    g_sw.ram_cap = (uint64_t)ram_mib << 20;
     const char *dev = "sdmc:";
     FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
     if (!sd || strncmp(path, dev, strlen(dev)) != 0) {
@@ -1412,7 +1426,7 @@ bool o2n_swap_start(const char *path, uint32_t mib)
              (unsigned long)ms(armTicksToNs(armGetSystemTick() - t0)),
              (unsigned long)(g_sw.chunk >> 10), (unsigned long)(SWAP_LOW >> 20),
              (unsigned long)g_sw.zbase, (unsigned long)(g_sw.zbase ? O2N_SWAP_ZPOOL_SIZE : 0),
-             O2N_SWAP_RAM_MIB);
+             ram_mib);
     return true;
 }
 
@@ -1450,6 +1464,12 @@ void o2n_swap_log_status(bool final)
              (unsigned long)g_st.kept, (unsigned long)g_st.refused, (unsigned long)g_st.full,
              (unsigned long)g_st.gc, (unsigned long)g_st.z_nomem, (unsigned long)g_st.failed_out,
              (unsigned long)g_st.failed_in, g_st.last_rc, final ? "; final" : "");
+    O2N_INFO("swap: faults read back chunks that went out %lu MiB ago or less: %lu, %lu MiB: "
+             "%lu, %lu MiB: %lu, more: %lu; %lu reads of the file",
+             (unsigned long)(64 * SWAP_BATCH * kib >> 10), (unsigned long)g_st.back_after[0],
+             (unsigned long)(256 * SWAP_BATCH * kib >> 10), (unsigned long)g_st.back_after[1],
+             (unsigned long)(1024 * SWAP_BATCH * kib >> 10), (unsigned long)g_st.back_after[2],
+             (unsigned long)g_st.back_after[3], (unsigned long)g_st.sd_reads);
     O2N_INFO("swap: %lu chunks did not shrink (%lu of them stayed in memory); to the file as "
              "they were for want of room: %lu, and %lu batches with no run",
              (unsigned long)g_st.z_nosave, (unsigned long)g_st.z_stayed,

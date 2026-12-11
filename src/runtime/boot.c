@@ -2192,7 +2192,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             char swap[O2N_PATH_MAX];
             if (gi->swap_mib && snprintf(swap, sizeof(swap), "%s/%s/%s", O2N_GAMES_DIR, game,
                                          O2N_SWAP_NAME) < (int)sizeof(swap)) {
-                o2n_swap_start(swap, gi->swap_mib);
+                o2n_swap_start(swap, gi->swap_mib, gi->swap_ram_mib);
             }
             o2n_reclaim_own();
         }

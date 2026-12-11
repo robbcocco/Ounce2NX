@@ -881,6 +881,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->memory = O2N_MEMORY_LAZY;
     gi->lazy_heap_mib = O2N_LAZY_HEAP_MIB_DEFAULT;
     gi->lazy_chunk_kib = O2N_LAZY_CHUNK_KIB_DEFAULT;
+    gi->swap_ram_mib = O2N_SWAP_RAM_MIB_DEFAULT;
     FILE *f = fopen(path, "r");
     if (!f) {
         return false;
@@ -1034,6 +1035,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
         } else if (strcmp(key, "swap_mib") == 0) {
             if (parse_u64(val, &u) && u <= O2N_SWAP_MIB_MAX) {
                 gi->swap_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "swap_ram_mib") == 0) {
+            if (parse_u64(val, &u) && u >= O2N_SWAP_RAM_MIB_MIN && u <= O2N_SWAP_RAM_MIB_MAX) {
+                gi->swap_ram_mib = (uint32_t)u;
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
