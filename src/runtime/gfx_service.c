@@ -240,6 +240,13 @@ static Result open_game_layer(void)
 
 void *o2n_gfx_take_window(void)
 {
+    /* NVN had the window before: a game that finalizes its NVN window and
+       makes another (Mewgenics' SDL does at start) gets the same one again.
+       The first swapchain let go of its buffers when it was destroyed; a
+       second layer is not to be had (vi's OpenLayer answered 0x272). */
+    if (g_o2n_gfx.nvn_window) {
+        return &g_game_win;
+    }
     if (g_cur != &g_game_fb && R_FAILED(open_game_layer())) {
         return NULL;
     }
