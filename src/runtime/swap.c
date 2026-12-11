@@ -85,6 +85,7 @@ static struct {
     uint8_t *z_buf;   /* one chunk: compressed, or read from the file */
     uint64_t req[SWAP_REQS]; /* index + 1 asked for by o2n_commit_range's callers */
     uint64_t oom_seen;       /* g_o2n_commit.oom_waits at the last look */
+    uint64_t room;           /* bytes o2n_swap_room's callers want free (0: none) */
     Thread thread;
     char path[128];
 } g_sw;
@@ -97,6 +98,7 @@ static struct {
     uint64_t z_peak;
     uint64_t in_z, in_sd, waits_in, dropped, refused, kept, gc, full, z_nomem;
     uint64_t failed_out, failed_in, pauses;
+    uint64_t room_asked, room_failed; /* o2n_swap_room: calls that waited, and in vain */
     uint64_t pack_ns, unpack_ns, write_ns, read_ns;
     uint32_t last_rc;
     uint32_t logged; /* failures logged */
@@ -223,30 +225,89 @@ static void z_drop(uint64_t idx)
     g_sw.zbytes -= (uint64_t)p * PAGE;
 }
 
-/* Keeps len compressed bytes of the chunk in memory. False if there is no
-   room in the range or no memory to map its pages. */
-static bool z_put(uint64_t idx, const uint8_t *data, uint32_t len)
+/* The pages one batch's compressed chunks go to: a run taken for the worst
+   case and mapped while the game is still paused, with the memory the
+   batch's chunks gave back (mapped later, the game's threads waiting for
+   memory took it first: the kernel refused, and the chunks went to the file
+   as they were). The chunks are compressed into it one after another; the
+   pages left over are given back. */
+typedef struct {
+    uint32_t at, cur, end; /* NONE: no pages */
+    bool mapped;
+} ZBatch;
+
+static void zb_take(ZBatch *z)
 {
-    uint32_t p = pages_of(len);
-    uint32_t at = g_sw.zbase ? runs_take(&g_sw.z, p) : NONE;
-    if (at == NONE) {
-        return false;
+    uint32_t n = SWAP_BATCH * g_sw.chunk_pages;
+    z->at = g_sw.zbase ? runs_take(&g_sw.z, n) : NONE;
+    z->cur = z->at;
+    z->end = z->at == NONE ? NONE : z->at + n;
+    z->mapped = false;
+}
+
+/* With the game paused, after its chunks are unmapped: as many pages as
+   those chunks gave back (the rest of the run goes back at once). */
+static void zb_map(ZBatch *z, uint32_t chunks)
+{
+    if (z->at == NONE) {
+        return;
     }
-    uint32_t rc = o2n_commit_svc_map(z_addr(at), (uint64_t)p * PAGE);
+    uint32_t end = z->at + chunks * g_sw.chunk_pages;
+    runs_mark(&g_sw.z, end, z->end - end, false);
+    z->end = end;
+    if (!chunks) {
+        return;
+    }
+    uint32_t rc = o2n_commit_svc_map(z_addr(z->at), (uint64_t)(z->end - z->at) * PAGE);
     if (rc) {
-        runs_mark(&g_sw.z, at, p, false);
         g_st.z_nomem++;
         g_st.last_rc = rc;
+        return;
+    }
+    z->mapped = true;
+}
+
+/* Compresses the chunk's copy into the batch's pages. False if it does not
+   save a page at least, or there are no pages. */
+static bool zb_put(ZBatch *z, uint64_t idx, const uint8_t *src)
+{
+    if (!z->mapped) {
         return false;
     }
-    memcpy((void *)(uintptr_t)z_addr(at), data, len);
-    g_sw.z_at[idx] = at;
-    g_sw.zlen[idx] = len;
+    uint64_t room = (uint64_t)(z->end - z->cur) * PAGE;
+    uint64_t cap = g_sw.chunk - PAGE < room ? g_sw.chunk - PAGE : room;
+    u64 t0 = armGetSystemTick();
+    long zl = o2n_lz4_compress(src, g_sw.chunk, (uint8_t *)(uintptr_t)z_addr(z->cur), cap);
+    g_st.pack_ns += armTicksToNs(armGetSystemTick() - t0);
+    if (zl <= 0) {
+        return false;
+    }
+    uint32_t p = pages_of((uint32_t)zl);
+    g_sw.z_at[idx] = z->cur;
+    g_sw.zlen[idx] = (uint32_t)zl;
+    z->cur += p;
     g_sw.zbytes += (uint64_t)p * PAGE;
     if (g_sw.zbytes > g_st.z_peak) {
         g_st.z_peak = g_sw.zbytes;
     }
+    g_st.z_bytes += (uint64_t)zl;
     return true;
+}
+
+/* Gives back the pages left over. */
+static void zb_done(ZBatch *z)
+{
+    if (z->at == NONE || z->cur == z->end) {
+        return;
+    }
+    if (z->mapped) {
+        uint32_t rc = o2n_commit_svc_unmap(z_addr(z->cur), (uint64_t)(z->end - z->cur) * PAGE);
+        if (rc) {
+            g_st.last_rc = rc; /* they stay taken */
+            return;
+        }
+    }
+    runs_mark(&g_sw.z, z->cur, z->end - z->cur, false);
 }
 
 /* Gives back the chunk's place in the file, if it has one. */
@@ -425,10 +486,11 @@ typedef struct {
     bool done[SWAP_BATCH]; /* taken out */
     bool back[SWAP_BATCH]; /* to be put back: it found no place */
     uint32_t n;
+    ZBatch z;
 } OutBatch;
 
 /* With the game paused: copies each chunk, marks it swapped and unmapped
-   and unmaps it. */
+   and unmaps it; then maps the pages for the compressed copies. */
 static void out_paused(void *ctx)
 {
     OutBatch *b = ctx;
@@ -462,6 +524,11 @@ static void out_paused(void *ctx)
         __atomic_fetch_sub(&c->chunks, 1, __ATOMIC_RELAXED);
         b->done[i] = true;
     }
+    uint32_t done = 0;
+    for (uint32_t i = 0; i < b->n; i++) {
+        done += b->done[i];
+    }
+    zb_map(&b->z, done);
 }
 
 /* With the game paused: maps back and fills the chunks that found no
@@ -496,7 +563,12 @@ static uint32_t ram_out(void)
     observe();
     OutBatch b = {.n = 0};
     b.n = pick_oldest(n, may_go_out, &g_sw.cursor, &g_sw.floor, b.idx, SWAP_BATCH);
-    if (!b.n || !o2n_reclaim_paused(true, out_paused, &b)) {
+    if (!b.n) {
+        return 0;
+    }
+    zb_take(&b.z);
+    if (!o2n_reclaim_paused(true, out_paused, &b)) {
+        zb_done(&b.z);
         return 0;
     }
     g_st.pauses++;
@@ -512,22 +584,15 @@ static uint32_t ram_out(void)
         z_drop(idx);
         sd_drop(idx);
         const uint8_t *src = g_sw.out_buf + (uint64_t)i * g_sw.chunk;
-        long zl = -1;
-        if (g_sw.zbase) {
-            /* It must save a page at least. */
-            u64 t0 = armGetSystemTick();
-            zl = o2n_lz4_compress(src, g_sw.chunk, g_sw.z_buf, g_sw.chunk - PAGE);
-            g_st.pack_ns += armTicksToNs(armGetSystemTick() - t0);
-        }
-        if (zl > 0 && z_put(idx, g_sw.z_buf, (uint32_t)zl)) {
+        if (zb_put(&b.z, idx, src)) {
             g_st.z_out++;
-            g_st.z_bytes += (uint64_t)zl;
             went++;
             continue;
         }
         p[np++] = (Put){.idx = idx, .src = src, .len = 0, .i = i};
         b.back[i] = true;
     }
+    zb_done(&b.z);
     sd_put(p, np);
     bool back = false;
     for (uint32_t k = 0; k < np; k++) {
@@ -584,12 +649,45 @@ static bool want_out(void)
     bool waiting = waits != g_sw.oom_seen;
     g_sw.oom_seen = waits;
     uint64_t left = free_bytes();
-    if (left < SWAP_LOW || waiting) {
+    uint64_t asked = __atomic_load_n(&g_sw.room, __ATOMIC_ACQUIRE);
+    if (asked && left >= asked) {
+        __atomic_compare_exchange_n(&g_sw.room, &asked, 0, false, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED);
+        asked = 0;
+    }
+    if (left < SWAP_LOW || waiting || asked) {
         g_sw.going = true;
     } else if (left >= SWAP_HIGH) {
         g_sw.going = false;
     }
     return g_sw.going;
+}
+
+bool o2n_swap_room(uint64_t bytes, uint32_t timeout_ms)
+{
+    O2nCommit *c = &g_o2n_commit;
+    if (!g_sw.on) {
+        return false;
+    }
+    for (uint32_t ms = 0;; ms++) {
+        if (free_bytes() >= bytes) {
+            return true;
+        }
+        if (ms >= timeout_ms) {
+            __atomic_add_fetch(&g_st.room_failed, 1, __ATOMIC_RELAXED);
+            return false;
+        }
+        uint64_t asked = __atomic_load_n(&g_sw.room, __ATOMIC_ACQUIRE);
+        while (asked < bytes && !__atomic_compare_exchange_n(&g_sw.room, &asked, bytes, false,
+                                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        }
+        if (ms == 0) {
+            __atomic_add_fetch(&g_st.room_asked, 1, __ATOMIC_RELAXED);
+        }
+        __atomic_add_fetch(&c->swap_bell, 1, __ATOMIC_ACQ_REL);
+        svcSignalToAddress(&c->swap_bell, SignalType_Signal, 0, 1);
+        svcSleepThread(1000000);
+    }
 }
 
 static bool want_on(void)
@@ -962,10 +1060,11 @@ void o2n_swap_log_status(bool final)
              (unsigned long)(g_st.in_z * kib >> 10), (unsigned long)(g_st.in_sd * kib >> 10),
              (unsigned long)g_st.waits_in);
     O2N_INFO("swap: ms compressing %lu, decompressing %lu, writing %lu, reading %lu; %lu pauses; "
-             "%lu MiB no longer wanted",
+             "%lu MiB no longer wanted; room asked for %lu times, not made %lu",
              (unsigned long)ms(g_st.pack_ns), (unsigned long)ms(g_st.unpack_ns),
              (unsigned long)ms(g_st.write_ns), (unsigned long)ms(g_st.read_ns),
-             (unsigned long)g_st.pauses, (unsigned long)(g_st.dropped * kib >> 10));
+             (unsigned long)g_st.pauses, (unsigned long)(g_st.dropped * kib >> 10),
+             (unsigned long)g_st.room_asked, (unsigned long)g_st.room_failed);
     O2N_INFO("swap: passed over %lu, refused by the kernel %lu, file full %lu, collected %lu, "
              "no memory for a compressed chunk %lu; failed %lu out, %lu in (last 0x%x)%s",
              (unsigned long)g_st.kept, (unsigned long)g_st.refused, (unsigned long)g_st.full,
