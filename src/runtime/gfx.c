@@ -314,6 +314,7 @@ enum {
     H_NV_INIT_CHECK,
     H_VI_BUFFER_MAX,
     H_VI_SWAP_EXT,
+    H_VI_CREATE_LAYER_SIZE,
     H_IMPLEMENTED,
 };
 
@@ -625,9 +626,8 @@ static void hk_vi_close_display(void *display)
     O2N_INFO("nn::vi::CloseDisplay");
 }
 
-static uint32_t hk_vi_create_layer(void **out, void *display)
+static uint32_t create_layer(void **out, void *display)
 {
-    FIRST_CALL(H_VI_CREATE_LAYER);
     if (!out || display != &g_display) {
         return RC_BAD_INPUT;
     }
@@ -649,6 +649,24 @@ static uint32_t hk_vi_create_layer(void **out, void *display)
     show_hook_colour("nn::vi::CreateLayer");
     *out = &g_layer;
     return 0;
+}
+
+static uint32_t hk_vi_create_layer(void **out, void *display)
+{
+    FIRST_CALL(H_VI_CREATE_LAYER);
+    return create_layer(out, display);
+}
+
+/* nn::vi::CreateLayer(Layer**, Display*, int, int): the same with the size
+   the game wants its layer to be (Mewgenics' SDL calls this one). The layer
+   is the runtime's, presented at the screen's size, and the game's window
+   textures set what it draws, so the size is only logged. Unhooked, the
+   SDK's own code got the runtime's display and the game found no window. */
+static uint32_t hk_vi_create_layer_size(void **out, void *display, int32_t w, int32_t h)
+{
+    FIRST_CALL(H_VI_CREATE_LAYER_SIZE);
+    O2N_INFO("nn::vi::CreateLayer: asked for %dx%d", w, h);
+    return create_layer(out, display);
 }
 
 static void hk_vi_destroy_layer(void *layer)
@@ -776,6 +794,8 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
                          FN(hk_vi_buffer_max)},
     [H_VI_SWAP_EXT] = {"_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii",
                        FN(hk_vi_swap_ext)},
+    [H_VI_CREATE_LAYER_SIZE] = {"_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEii",
+                                FN(hk_vi_create_layer_size)},
 
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
        guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever
