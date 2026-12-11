@@ -50,6 +50,9 @@
 /* Places of chunks no longer swapped are looked for at most this often
    while chunks go out. */
 #define COLLECT_NS 1000000000ull
+/* Chunks that did not compress are tried again after this long (one run
+   tried 115034 times, 7 GiB, while the game loaded). */
+#define PACKED_NS (30ull * 1000000000ull)
 #define NONE UINT32_MAX
 #define RC_TIMED_OUT 0xea01u /* KERNELRESULT(TimedOut) */
 
@@ -83,6 +86,10 @@ static struct {
     uint32_t floor, z_floor;   /* chunks born at or before go first */
     uint64_t cursor, z_cursor; /* chunk indices the next looks start at */
     uint64_t collected;        /* tick of the last look for places no longer wanted */
+    /* Per chunk: it did not compress when it last went out and stayed;
+       passed over until it is unmapped, an urgent need, or PACKED_NS. */
+    uint64_t *packed;
+    uint64_t packed_reset; /* tick the bits were last cleared */
     uint8_t *out_buf; /* SWAP_BATCH chunks: the copies one pause takes */
     uint8_t *wr_buf;  /* SWAP_BATCH chunks: what one write puts in the file */
     uint8_t *in_buf;  /* one chunk */
@@ -374,6 +381,11 @@ static void observe(void)
 {
     const O2nCommit *c = &g_o2n_commit;
     uint32_t e = ++g_sw.epoch;
+    uint64_t words = (g_sw.nchunks + 63) / 64;
+    if (armTicksToNs(armGetSystemTick() - g_sw.packed_reset) >= PACKED_NS) {
+        memset(g_sw.packed, 0, words * sizeof(uint64_t));
+        g_sw.packed_reset = armGetSystemTick();
+    }
     for (uint64_t w = 0; w * 64 < g_sw.nchunks; w++) {
         uint64_t m = __atomic_load_n(&c->bitmap[w], __ATOMIC_ACQUIRE);
         uint64_t s = __atomic_load_n(&c->swapped[w], __ATOMIC_ACQUIRE);
@@ -384,6 +396,7 @@ static void observe(void)
                 }
             } else if (!((s >> j) & 1)) {
                 g_sw.born[i] = 0;
+                g_sw.packed[w] &= ~(1ull << j); /* new content when it is mapped again */
             }
         }
     }
@@ -392,7 +405,8 @@ static void observe(void)
 static bool may_go_out(uint64_t idx)
 {
     const O2nCommit *c = &g_o2n_commit;
-    return bit(c->bitmap, idx) && !bit(c->swapped, idx) && !(c->holes && bit(c->holes, idx));
+    return bit(c->bitmap, idx) && !bit(c->swapped, idx) && !(c->holes && bit(c->holes, idx)) &&
+           (g_sw.urgent || !bit(g_sw.packed, idx));
 }
 
 static bool may_go_on(uint64_t idx)
@@ -616,8 +630,10 @@ static uint32_t ram_out(void)
         if (put == 0 && !g_sw.urgent) {
             /* It does not compress (a file the game read, still packed, which
                it unpacks and frees soon): written to the file as it is at
-               16 MB/s it cost more than it gave. It stays, the youngest. */
+               16 MB/s it cost more than it gave. It stays, and is passed over
+               for a while. */
             g_st.z_stayed++;
+            g_sw.packed[idx / 64] |= 1ull << (idx % 64);
             continue;
         }
         p[np++] = (Put){.idx = idx, .src = src, .len = 0, .i = i};
@@ -1029,11 +1045,13 @@ bool o2n_swap_start(const char *path, uint32_t mib)
     g_sw.sd_at = (uint32_t *)malloc(g_sw.nchunks * sizeof(uint32_t));
     g_sw.zlen = (uint32_t *)calloc(g_sw.nchunks, sizeof(uint32_t));
     g_sw.born = (uint32_t *)calloc(g_sw.nchunks, sizeof(uint32_t));
+    g_sw.packed = (uint64_t *)calloc(words, sizeof(uint64_t));
     g_sw.out_buf = (uint8_t *)aligned_alloc(0x1000, SWAP_BATCH * g_sw.chunk);
     g_sw.wr_buf = (uint8_t *)aligned_alloc(0x1000, SWAP_BATCH * g_sw.chunk);
     g_sw.in_buf = (uint8_t *)aligned_alloc(0x1000, g_sw.chunk);
     g_sw.z_buf = (uint8_t *)aligned_alloc(0x1000, g_sw.chunk);
-    if (!c->swapped || !g_sw.z_at || !g_sw.sd_at || !g_sw.zlen || !g_sw.born || !g_sw.out_buf ||
+    if (!c->swapped || !g_sw.z_at || !g_sw.sd_at || !g_sw.zlen || !g_sw.born || !g_sw.packed ||
+        !g_sw.out_buf ||
         !g_sw.wr_buf || !g_sw.in_buf || !g_sw.z_buf ||
         !runs_init(&g_sw.sd, (uint32_t)(size / PAGE))) {
         O2N_ERR("swap: out of memory for its bookkeeping; no swap");
