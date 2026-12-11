@@ -43,6 +43,7 @@
 #include "o2n/ipc.h"
 #include "o2n/log.h"
 #include "o2n/reclaim.h"
+#include "o2n/swap.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/nvn_pack.h"
 #include "o2n/dksh_edit.h"
@@ -3054,6 +3055,14 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
         if (o2n_reclaim_now(used + need + GPU_MAP_HEADROOM - total + (32ull << 20), true)) {
             svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
         }
+    }
+    /* Then the swap (o2n/swap.h): it takes chunks out until there is room,
+       for up to 2 s. Without it a game that loads faster than the swap
+       keeps up drew from the stand-in block (white flashes in Mewgenics'
+       loading). */
+    if (used + need + GPU_MAP_HEADROOM > total &&
+        o2n_swap_room(need + GPU_MAP_HEADROOM + (32ull << 20), 2000)) {
+        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     }
     if (used + need + GPU_MAP_HEADROOM > total) {
         if (!h->warned) {

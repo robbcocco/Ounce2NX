@@ -328,7 +328,7 @@ __wrap___libnx_exception_entry:
     movk    x7, #(150000 >> 16), lsl #16
     cmp     x6, x7
     b.hs    57f
-    tst     x6, #63                 /* ring again every 64 steps */
+    tst     x6, #7                  /* ring again every 8 steps: another fault may have taken the slot */
     b.ne    53b
     b       51b
 55: mov     w6, #0
