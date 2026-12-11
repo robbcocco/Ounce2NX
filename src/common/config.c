@@ -1024,6 +1024,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "free_drop") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->free_drop = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "swap_mib") == 0) {
             if (parse_u64(val, &u) && u <= O2N_SWAP_MIB_MAX) {
                 gi->swap_mib = (uint32_t)u;

@@ -367,11 +367,13 @@ typedef struct {
     /* The first "size = ..." line (1-based): render sizes are settings now
        (O2nConfig render_w/h), so the boot refuses a game.ini with one. */
     uint32_t size_old_line;
-    /* Memory: from the profile's memory, lazy_heap_mib, lazy_chunk_kib and
-       swap_mib. An invalid value keeps the default and sets mem_bad_line. */
+    /* Memory: from the profile's memory, lazy_heap_mib, lazy_chunk_kib,
+       free_drop and swap_mib. An invalid value keeps the default and sets
+       mem_bad_line. */
     O2nMemoryMode memory;
     uint32_t lazy_heap_mib;  /* O2N_LAZY_HEAP_MIB_MIN..MAX */
     uint32_t lazy_chunk_kib; /* a power of two, 4..2048 */
+    bool free_drop;          /* frees of lazy memory give back chunks (o2n/freedrop.h) */
     uint32_t swap_mib;       /* the swap file (o2n/swap.h), 0..O2N_SWAP_MIB_MAX; 0: none */
     /* The first line of a key the runtime no longer takes (1-based, 0 if
        none) and which key it is (o2n_config_gone names it and says why):

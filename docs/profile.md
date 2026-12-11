@@ -67,7 +67,9 @@ These go into the title (NSP). After a change, build and install it again.
 Everything else goes to the console in `game.ini` (`sdftp.py push-ini`, no
 new title needed):
 
-- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`, and
+- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`,
+  `free_drop = on` (with lazy memory: large blocks the game frees give
+  their memory back at once), and
   `swap_mib` (with lazy memory: a swap file of that many MiB, at most 4032,
   in the game's folder on the SD card; when the console runs short, chunks
   of the game's memory are compressed in memory, up to 1 GiB of them, and
