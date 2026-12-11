@@ -1498,7 +1498,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         /* Graphics hooks: after the rewrite, so they replace whatever it put
            at a function's first instruction. The graphics table's stops for
            nn::codec step aside when the runtime's decoder takes it over. */
-        bool hooked[64] = {false};
+        bool hooked[128] = {false};
+        if (g_o2n_gfx_hook_count > sizeof(hooked) / sizeof(hooked[0])) {
+            o2n_snprintf(rerr, sizeof(rerr), "graphics: %u hooks, flags for %u",
+                         g_o2n_gfx_hook_count, (unsigned)(sizeof(hooked) / sizeof(hooked[0])));
+            wrc = -1;
+        }
         bool vdec_on = wrc == 0 && vdec_complete(false);
         for (uint32_t i = 0; i < g_o2n_gfx_hook_count && vdec_on; i++) {
             for (uint32_t j = 0; j < g_o2n_vdec_hook_count && !hooked[i]; j++) {
