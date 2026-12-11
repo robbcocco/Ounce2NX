@@ -1560,8 +1560,9 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                 O2N_INFO("%-8s memset hooked for zero fills of lazy memory", ml->name);
             }
         }
-        /* The SDK allocator's Free, for frees of lazy memory (o2n/freedrop.h),
-           when game.ini asks for it (free_drop = on). */
+        /* The SDK allocator's Free, for frees of lazy memory, and its
+           Allocate(size, alignment), for parked blocks (o2n/freedrop.h), when
+           game.ini asks for it (free_drop = on). */
         for (uint32_t m = 0; m < g_b.lay.count && wrc == 0 && gi->free_drop; m++) {
             const O2nModuleLayout *ml = &g_b.lay.mod[m];
             if (strcmp(ml->name, "sdk") != 0) {
@@ -1589,6 +1590,24 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
             g_o2n_free_drop.body = g_b.dst + ml->offset + off + 4;
             g_o2n_free_drop.size_of = g_b.dst + ml->offset + size_of;
             O2N_INFO("%-8s StandardAllocator::Free hooked for frees of lazy memory", ml->name);
+            uint64_t aoff = o2n_hook_find(img, ml->size, &ml->hdr,
+                                          "_ZN2nn3mem17StandardAllocator8AllocateEmm");
+            uint32_t afirst = aoff ? o2n_rd32(img + aoff) : 0;
+            if (!aoff || !o2n_free_drop_entry_ok(afirst)) {
+                O2N_INFO("%-8s StandardAllocator::Allocate(size, alignment) missing, or begins "
+                         "with 0x%08x: no parked blocks",
+                         ml->name, afirst);
+                break;
+            }
+            if (!o2n_hook_install_at(img, ml->hdr.seg[0].size, g_b.dst + ml->offset, &t, aoff, 0,
+                                     (uint64_t)(uintptr_t)o2n_alloc_entry, why, sizeof(why))) {
+                o2n_snprintf(rerr, sizeof(rerr), "%s StandardAllocator::Allocate: %s", ml->name,
+                             why);
+                wrc = -1;
+                break;
+            }
+            g_o2n_free_drop.alloc_body = g_b.dst + ml->offset + aoff + 4;
+            O2N_INFO("%-8s StandardAllocator::Allocate hooked for parked blocks", ml->name);
         }
         /* The movie decoder (movie.c): all or nothing. */
         if (wrc == 0) {

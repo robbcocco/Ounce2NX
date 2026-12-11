@@ -16,6 +16,22 @@
  * are; small ones seldom), and the allocator's GetSizeOf gives their size.
  * The chunks holding the block's first and last bytes stay: the allocator
  * may keep its own words at a block's ends. Runs on game threads.
+ *
+ * Parked blocks. A game that makes a memory pool over a block it allocates,
+ * then finalizes the pool and frees the block, again and again (Mewgenics'
+ * SDL does for each transfer buffer, several a frame), cost a deko3d memory
+ * block made and destroyed each time, and the block's chunks given back and
+ * mapped again. StandardAllocator::Allocate(size, alignment) is hooked too
+ * (o2n_alloc_entry): it notes the page-aligned blocks of O2N_PARK_MIN or
+ * more it hands out, with their call site (three return addresses). The
+ * NVN service keeps the GPU blocks of a pool that goes over a noted block
+ * (nvn_dk.c); the free of such a block parks it, not freed, and the next
+ * Allocate from the same call site with the same size and alignment gets it
+ * back, with its GPU blocks still made. A block mapped for the GPU thus
+ * stays the game's: the allocator never hands it to anyone else (the
+ * kernel refuses a thread stack or an IPC buffer over device memory). Kept
+ * GPU blocks not taken back for a while are destroyed by the service
+ * thread; the parked block is then freed by the next hooked Allocate or Free.
  */
 
 #include <stdbool.h>
@@ -23,16 +39,18 @@
 #include <stdint.h>
 
 typedef struct {
-    uint64_t body;    /* 0x00 Free's second instruction (0: no hook) */
-    uint32_t on;      /* 0x08 set once lazy memory is up */
+    uint64_t body;       /* 0x00 Free's second instruction (0: no hook) */
+    uint32_t on;         /* 0x08 set once lazy memory is up */
     uint32_t pad;
-    uint64_t size_of; /* GetSizeOf(const StandardAllocator*, const void*) */
-    uint64_t frees;   /* blocks that gave back chunks */
-    uint64_t chunks;  /* chunks given back (mapped ones unmapped, swapped ones let go) */
+    uint64_t size_of;    /* GetSizeOf(const StandardAllocator*, const void*) */
+    uint64_t frees;      /* blocks that gave back chunks */
+    uint64_t chunks;     /* chunks given back (mapped ones unmapped, swapped ones let go) */
+    uint64_t alloc_body; /* 0x28 Allocate(size, alignment)'s second instruction (0: no hook) */
 } O2nFreeDrop;
 
 _Static_assert(offsetof(O2nFreeDrop, body) == 0x00, "hook_asm.s");
 _Static_assert(offsetof(O2nFreeDrop, on) == 0x08, "hook_asm.s");
+_Static_assert(offsetof(O2nFreeDrop, alloc_body) == 0x28, "hook_asm.s");
 
 extern O2nFreeDrop g_o2n_free_drop;
 
@@ -43,5 +61,48 @@ static inline bool o2n_free_drop_entry_ok(uint32_t insn)
 }
 
 void o2n_free_entry(void);
-/* From o2n_free_entry, before the original Free(allocator, p). */
-void o2n_free_drop(const void *allocator, void *p);
+void o2n_alloc_entry(void);
+/* From o2n_free_entry, before the original Free(allocator, p): true when
+   the block is parked (the original is not run then). */
+bool o2n_free_drop(const void *allocator, void *p);
+/* From o2n_alloc_entry, for O2N_PARK_MIN bytes or more (hook_asm.s has the
+   value too): a parked block for this call site, size and alignment, or
+   NULL. lr and fp are the caller's return address and frame record. */
+void *o2n_park_take(const void *allocator, uint64_t size, uint64_t align, uint64_t lr,
+                    uint64_t fp);
+/* From o2n_alloc_entry, after the original Allocate returned block. */
+void o2n_park_note(const void *allocator, uint64_t size, uint64_t align, uint64_t lr,
+                   uint64_t fp, void *block);
+
+#define O2N_PARK_MIN (1ull << 20)
+#define O2N_PARK_N 64u
+
+/* A noted block's state word: the state (bits 0-3), the GPU blocks the
+   service keeps over it (bits 4-11) and a generation (bits 12-31, one more
+   each time the entry notes a block), all changed by one compare-and-swap.
+   LIVE: the game's. PARKED: freed by the game, kept by the hook. RELEASE: no
+   GPU block is kept over it any more; the next hook frees it. WRITING:
+   being noted. A block's memory goes back to the allocator only with no GPU
+   block kept over it: the service lowers the count once a block is
+   destroyed. */
+enum { O2N_PARK_EMPTY, O2N_PARK_WRITING, O2N_PARK_LIVE, O2N_PARK_PARKED, O2N_PARK_RELEASE };
+#define O2N_PARK_STATE 0xfu
+#define O2N_PARK_KEPT_ONE 0x10u
+#define O2N_PARK_KEPT 0xff0u
+#define O2N_PARK_GEN_ONE 0x1000u
+
+typedef struct {
+    uint64_t addr, size, align;
+    uint64_t site[3];
+    const void *allocator;
+    uint32_t word;
+} O2nPark;
+
+typedef struct {
+    O2nPark e[O2N_PARK_N];
+    uint32_t cursor;
+    uint32_t release;                 /* entries in RELEASE */
+    uint64_t parked, taken, released; /* frees parked, blocks handed back, parked blocks freed */
+} O2nParkSet;
+
+extern O2nParkSet g_o2n_park;

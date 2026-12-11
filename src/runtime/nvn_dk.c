@@ -39,6 +39,7 @@
 #include "o2n/giveback.h"
 #include "o2n/bisect.h"
 #include "o2n/dither.h"
+#include "o2n/freedrop.h"
 #include "o2n/gfx.h"
 #include "o2n/ipc.h"
 #include "o2n/log.h"
@@ -3091,6 +3092,147 @@ uint64_t o2n_nvn_uncommitted(uint64_t addr, uint64_t size)
 /* Partial blocks made so far (the frame pacing report). */
 static uint64_t g_nvn_blocks_made;
 
+/* --- partial blocks kept over parked blocks ---------------------------------
+   A pool that goes over a block the game's allocator noted (o2n/freedrop.h)
+   keeps its partial blocks; the game's free of the block then parks it,
+   and the pool made over it again (the block handed back to the same call
+   site) takes them back. Mewgenics' SDL makes a pool for each transfer
+   buffer, several a frame: each was a deko3d memory block made and
+   destroyed, 7 to 10 ms of the service thread a frame. A kept block goes
+   when a block is asked for over its memory with other flags or bounds,
+   after RKEEP_NS without being taken back, for room in the set, and when
+   the device closes. The noted block counts the blocks kept over it, and
+   the count drops only after the destroy: its memory goes back to the
+   allocator with no GPU mapping left over it. Service thread. */
+#define RKEEP_N 16
+#define RKEEP_NS (2000ull * 1000000ull)
+typedef struct {
+    uint64_t cpu, size;
+    uint32_t flags; /* what the block was asked for with */
+    uint32_t slot;  /* the pool it was made for (the gone note) */
+    uint32_t park;  /* its noted block in g_o2n_park */
+    bool image;
+    DkMemBlock mb;
+    uint64_t gpu;
+    uint64_t at; /* tick when it was kept */
+} RKeep;
+static RKeep g_rkeep[RKEEP_N];
+static uint64_t g_rkeep_hits;
+
+/* Adds n to the kept count of noted block i; the last one gone from a
+   parked block lets the allocator hooks free it. */
+static void park_kept_add(uint32_t i, int32_t n)
+{
+    O2nPark *e = &g_o2n_park.e[i];
+    uint32_t w = __atomic_load_n(&e->word, __ATOMIC_ACQUIRE), nw;
+    bool rel;
+    do {
+        nw = w + (uint32_t)n * O2N_PARK_KEPT_ONE;
+        rel = !(nw & O2N_PARK_KEPT) && (nw & O2N_PARK_STATE) == O2N_PARK_PARKED;
+        if (rel) {
+            nw = (nw & ~O2N_PARK_STATE) | O2N_PARK_RELEASE;
+        }
+    } while (!__atomic_compare_exchange_n(&e->word, &w, nw, false, __ATOMIC_ACQ_REL,
+                                          __ATOMIC_ACQUIRE));
+    if (rel) {
+        __atomic_add_fetch(&g_o2n_park.release, 1, __ATOMIC_ACQ_REL);
+    }
+}
+
+/* The live noted block holding [cpu, +size), its kept count raised by n
+   (the generation in the word checks the fields read); -1 if none. */
+static int32_t park_hold(uint64_t cpu, uint64_t size, uint32_t n)
+{
+    for (uint32_t i = 0; i < O2N_PARK_N; i++) {
+        O2nPark *e = &g_o2n_park.e[i];
+        uint32_t w = __atomic_load_n(&e->word, __ATOMIC_ACQUIRE);
+        while ((w & O2N_PARK_STATE) == O2N_PARK_LIVE && e->addr <= cpu &&
+               cpu + size <= e->addr + e->size &&
+               ((w & O2N_PARK_KEPT) >> 4) + n <= (O2N_PARK_KEPT >> 4)) {
+            if (__atomic_compare_exchange_n(&e->word, &w, w + n * O2N_PARK_KEPT_ONE, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return (int32_t)i;
+            }
+        }
+    }
+    return -1;
+}
+
+static void rkeep_destroy(RKeep *k)
+{
+    o2n_nvn_gone_note(k->slot, k->gpu, k->size);
+    dkMemBlockDestroy(k->mb);
+    k->mb = NULL;
+    park_kept_add(k->park, -1);
+}
+
+/* Destroys the kept blocks older than RKEEP_NS (all with all). */
+static void rkeep_sweep(bool all)
+{
+    uint64_t now = armGetSystemTick();
+    for (uint32_t i = 0; i < RKEEP_N; i++) {
+        RKeep *k = &g_rkeep[i];
+        if (k->mb && (all || armTicksToNs(now - k->at) > RKEEP_NS)) {
+            rkeep_destroy(k);
+        }
+    }
+}
+
+/* The kept block over just [cpu, +size) asked for with flags, taken out of
+   the set (the pool's range holds it from now on), or NULL; other kept
+   blocks over that memory are destroyed. */
+static DkMemBlock rkeep_take(uint64_t cpu, uint64_t size, uint32_t flags, bool *image)
+{
+    rkeep_sweep(false);
+    DkMemBlock hit = NULL;
+    for (uint32_t i = 0; i < RKEEP_N; i++) {
+        RKeep *k = &g_rkeep[i];
+        if (!k->mb || k->cpu >= cpu + size || cpu >= k->cpu + k->size) {
+            continue;
+        }
+        if (!hit && k->cpu == cpu && k->size == size && k->flags == flags) {
+            hit = k->mb;
+            *image = k->image;
+            k->mb = NULL;
+            park_kept_add(k->park, -1);
+            g_rkeep_hits++;
+            continue;
+        }
+        rkeep_destroy(k);
+    }
+    return hit;
+}
+
+/* Keeps the partial block e of the pool in slot (memory at cpu) over noted
+   block park, whose count already holds it; the oldest kept block goes if
+   the set is full. */
+static void rkeep_put(uint32_t slot, uint64_t cpu, const NvnRange *e, uint32_t park)
+{
+    RKeep *k = NULL;
+    for (uint32_t i = 0; i < RKEEP_N; i++) {
+        RKeep *c = &g_rkeep[i];
+        if (!c->mb) {
+            k = c;
+            break;
+        }
+        if (!k || c->at < k->at) {
+            k = c;
+        }
+    }
+    if (k->mb) {
+        rkeep_destroy(k);
+    }
+    *k = (RKeep){.cpu = cpu + e->lo,
+                 .size = e->hi - e->lo,
+                 .flags = e->flags,
+                 .slot = slot,
+                 .park = park,
+                 .image = e->image,
+                 .mb = e->mb,
+                 .gpu = e->gpu,
+                 .at = armGetSystemTick()};
+}
+
 /* The partial block of pool `slot` that covers [off, off + size), made if no
    block covers it yet. Service thread. */
 static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
@@ -3138,29 +3280,35 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
     if (gpu_commit(h, slot, addr, hi - lo) != 0) {
         return NULL;
     }
-    DkMemBlockMaker mm;
-    dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)(hi - lo));
-    mm.storage = h->cpu + lo;
     /* Image mappings of the runtime's own when they work (no compressible
        mapping, and a generic one only at the first texture); deko3d's
        otherwise, and where those fail. */
     bool own = o2n_nvn_own_images();
-    mm.flags = pool_dk_flags(h) | (own ? 0 : DkMemBlockFlags_Image);
+    uint32_t asked = pool_dk_flags(h) | (own ? 0 : DkMemBlockFlags_Image);
     bool image = !own;
-    g_space_pool = slot;
-    DkMemBlock mb = memblock_create(&mm);
-    if (!mb && image) {
-        mm.flags &= ~DkMemBlockFlags_Image;
-        image = false;
+    DkMemBlock mb = rkeep_take(addr, hi - lo, asked, &image);
+    bool kept = mb != NULL;
+    if (!kept) {
+        DkMemBlockMaker mm;
+        dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)(hi - lo));
+        mm.storage = h->cpu + lo;
+        mm.flags = asked;
         g_space_pool = slot;
         mb = memblock_create(&mm);
+        if (!mb && image) {
+            mm.flags &= ~DkMemBlockFlags_Image;
+            image = false;
+            g_space_pool = slot;
+            mb = memblock_create(&mm);
+        }
+        if (!mb) {
+            O2N_ERR("NVN: memory pool %u: deko3d memory block over pool offsets 0x%lx..0x%lx "
+                    "failed",
+                    slot, (unsigned long)lo, (unsigned long)hi);
+            return NULL;
+        }
+        pool_attr_check(slot, h->cpu + lo, hi - lo, mm.flags);
     }
-    if (!mb) {
-        O2N_ERR("NVN: memory pool %u: deko3d memory block over pool offsets 0x%lx..0x%lx failed",
-                slot, (unsigned long)lo, (unsigned long)hi);
-        return NULL;
-    }
-    pool_attr_check(slot, h->cpu + lo, hi - lo, mm.flags);
     e = calloc(1, sizeof(*e));
     if (!e) {
         dkMemBlockDestroy(mb);
@@ -3171,6 +3319,7 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
     e->mb = mb;
     e->gpu = dkMemBlockGetGpuAddr(mb);
     e->image = image;
+    e->flags = asked;
     /* In the index before any window names it; it stays mapped (and in the
        index) until the pool goes, also once a larger block covers it. */
     o2n_nvn_gpu_span_add(slot, e->gpu, hi - lo);
@@ -3187,11 +3336,15 @@ static NvnRange *range_get(uint32_t slot, uint64_t off, uint64_t size)
         }
     }
     h->nranges++;
-    g_nvn_blocks_made++;
+    g_nvn_blocks_made += !kept;
     g_blk_ticks += armGetSystemTick() - t0;
     h->range_bytes += hi - lo;
     g_nvn.pool_bytes += hi - lo;
-    if (h->nranges <= 4 || !(h->nranges & (h->nranges - 1))) {
+    if (kept && !(g_rkeep_hits & (g_rkeep_hits - 1))) {
+        O2N_INFO("NVN: memory pool %u: GPU block over pool offsets 0x%lx..0x%lx taken back from "
+                 "a parked block (%lu so far)",
+                 slot, (unsigned long)lo, (unsigned long)hi, (unsigned long)g_rkeep_hits);
+    } else if (!kept && (h->nranges <= 4 || !(h->nranges & (h->nranges - 1)))) {
         O2N_INFO("NVN: memory pool %u: GPU block %u over pool offsets 0x%lx..0x%lx%s; %lu of "
                  "%lu MiB of this pool mapped, %lu MiB of lazy memory mapped",
                  slot, h->nranges, (unsigned long)lo, (unsigned long)hi,
@@ -3774,13 +3927,21 @@ void __wrap_dkMemBlockDestroy(DkMemBlock mb)
 
 static void ranges_destroy(NvnPoolHost *h)
 {
+    uint32_t slot = (uint32_t)(h - g_nvn.pools) + 1;
+    uint64_t cpu = (uint64_t)(uintptr_t)h->cpu;
+    /* Kept for the pool made over the same block again (rkeep_put). */
+    int32_t park = h->nranges && h->nranges <= RKEEP_N ? park_hold(cpu, h->size, h->nranges) : -1;
     NvnRange *e = h->ranges;
     while (e) {
         NvnRange *n = e->next;
         o2n_nvn_ximg_destroy(e->ximg);
-        /* Last before the destroy: the wrap then does not note it again. */
-        o2n_nvn_gone_note((uint32_t)(h - g_nvn.pools) + 1, e->gpu, e->hi - e->lo);
-        dkMemBlockDestroy(e->mb);
+        if (park >= 0) {
+            rkeep_put(slot, cpu, e, (uint32_t)park);
+        } else {
+            /* Last before the destroy: the wrap then does not note it again. */
+            o2n_nvn_gone_note(slot, e->gpu, e->hi - e->lo);
+            dkMemBlockDestroy(e->mb);
+        }
         g_nvn.pool_bytes -= e->hi - e->lo;
         free(e);
         e = n;
@@ -4144,6 +4305,8 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
         __atomic_store_n(&h->state, 2, __ATOMIC_RELEASE);
         return rc;
     }
+    bool unused;
+    (void)rkeep_take(addr, h->size, 0, &unused); /* flags 0 match none: kept blocks over it go */
     DkMemBlockMaker mm;
     dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)h->size);
     mm.storage = h->cpu;
@@ -13289,6 +13452,7 @@ static uint32_t device_reset(void)
         }
         g_nvn.pools[i].state = 0;
     }
+    rkeep_sweep(true);
     big_fini();
     o2n_nvn_vpool_device_reset();
     __atomic_store_n(&g_nvn.device_up, false, __ATOMIC_RELEASE);
@@ -16672,6 +16836,7 @@ static uint32_t service_call(NvnCall *c)
         break;
     case NC_PRESENT:
         g_present_group = (uint32_t)c->a[3];
+        rkeep_sweep(false);
         r = qok && c->a[1] && c->a[1] <= NVN_MAX_WINDOWS
                 ? present(q, (uint32_t)c->a[1], (uint32_t)c->a[2])
                 : k_fail;

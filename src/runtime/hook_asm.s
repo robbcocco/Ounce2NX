@@ -149,8 +149,10 @@ o2n_memset_orig:
 
 // nn::mem::StandardAllocator::Free(this, p), from its hook veneer
 // (include/o2n/freedrop.h): while the drop is on, o2n_free_drop(this, p)
-// first; then the original from its second instruction (its first, pacibsp,
-// is a no-op on the Switch 1). x16 and x17 are free at a function entry.
+// first, which returns true for a block it parks (the original is not run
+// then); else the original from its second instruction (its first,
+// pacibsp, is a no-op on the Switch 1). x16 and x17 are free at a function
+// entry.
     .global o2n_free_entry
     .type o2n_free_entry, %function
     .balign 16
@@ -164,11 +166,56 @@ o2n_free_entry:
     stp  x0, x1, [sp, #0x10]
     str  x18, [sp, #0x20]
     bl   o2n_free_drop
+    mov  w17, w0
     ldp  x0, x1, [sp, #0x10]
     ldr  x18, [sp, #0x20]
     ldp  x29, x30, [sp], #0x30
-    adrp x16, g_o2n_free_drop
+    tbz  w17, #0, 2f
+    ret                         // parked
+2:  adrp x16, g_o2n_free_drop
     add  x16, x16, :lo12:g_o2n_free_drop
 1:  ldr  x17, [x16]             // body
     br   x17
     .size o2n_free_entry, . - o2n_free_entry
+
+// nn::mem::StandardAllocator::Allocate(this, size, alignment), from its
+// hook veneer (include/o2n/freedrop.h): while the drop is on, for
+// O2N_PARK_MIN (1 MiB) or more, a parked block from o2n_park_take(this,
+// size, alignment, lr, fp), else the original's block, noted by
+// o2n_park_note; smaller sizes go straight to the original.
+    .global o2n_alloc_entry
+    .type o2n_alloc_entry, %function
+    .balign 16
+o2n_alloc_entry:
+    adrp x16, g_o2n_free_drop
+    add  x16, x16, :lo12:g_o2n_free_drop
+    ldr  w17, [x16, #8]         // on
+    cbz  w17, 1f
+    cmp  x1, #0x100, lsl #12    // O2N_PARK_MIN
+    b.lo 1f
+    stp  x29, x30, [sp, #-0x40]!
+    mov  x29, sp
+    stp  x0, x1, [sp, #0x10]
+    stp  x2, x18, [sp, #0x20]
+    ldp  x4, x3, [sp]           // the caller's frame record and return address
+    bl   o2n_park_take
+    cbnz x0, 2f
+    ldp  x0, x1, [sp, #0x10]
+    ldr  x2, [sp, #0x20]
+    adrp x16, g_o2n_free_drop
+    add  x16, x16, :lo12:g_o2n_free_drop
+    ldr  x17, [x16, #0x28]      // alloc_body
+    blr  x17
+    str  x0, [sp, #0x30]
+    mov  x5, x0
+    ldp  x0, x1, [sp, #0x10]
+    ldr  x2, [sp, #0x20]
+    ldp  x4, x3, [sp]
+    bl   o2n_park_note
+    ldr  x0, [sp, #0x30]
+2:  ldr  x18, [sp, #0x28]
+    ldp  x29, x30, [sp], #0x40
+    ret
+1:  ldr  x17, [x16, #0x28]      // alloc_body
+    br   x17
+    .size o2n_alloc_entry, . - o2n_alloc_entry

@@ -69,7 +69,9 @@ new title needed):
 
 - memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`, and
   `free_drop = on` (with lazy memory: large blocks the game frees give
-  their memory back at once);
+  their memory back at once, and a block that held a memory pool is kept,
+  with its GPU mapping, for the next allocation of that size from the same
+  place);
 - settings defaults: `render`, `dynamic_floor`, `texture_size` and the
   like, as in `config/settings.ini.example`;
 - patches, options, scene sizes, shader swaps and GPU switches.
