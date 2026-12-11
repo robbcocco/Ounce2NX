@@ -70,8 +70,9 @@ new title needed):
 - memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`, and
   `swap_mib` (with lazy memory: a swap file of that many MiB, at most 4032,
   in the game's folder on the SD card; when the console runs short, chunks
-  of the game's memory are compressed in memory, up to 1 GiB of them, and
-  the rest go on to the file; they come back when the game touches them);
+  of the game's memory are compressed in memory, up to `swap_ram_mib` MiB
+  of them (128 to 2048, 1024 if not given), and the rest go on to the
+  file; they come back when the game touches them);
 - settings defaults: `render`, `dynamic_floor`, `texture_size` and the
   like, as in `config/settings.ini.example`;
 - patches, options, scene sizes, shader swaps and GPU switches.
