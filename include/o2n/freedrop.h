@@ -110,6 +110,8 @@ typedef struct {
     uint32_t release;                 /* entries in RELEASE */
     uint64_t park_seq;                /* stamped into e->seq on park */
     uint64_t parked, taken, released; /* frees parked, blocks handed back, parked blocks freed */
+    uint64_t noted, evicted, unnoted; /* allocations noted, of them over another's live
+                                         note, and with no entry free */
 } O2nParkSet;
 
 extern O2nParkSet g_o2n_park;

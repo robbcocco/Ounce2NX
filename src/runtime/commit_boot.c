@@ -447,10 +447,14 @@ void o2n_commit_log_status(bool final)
     uint64_t parked = __atomic_load_n(&g_o2n_park.parked, __ATOMIC_RELAXED);
     if (parked) {
         O2N_INFO("lazy memory: %lu frees parked a block with GPU blocks kept over it; %lu "
-                 "allocations took one back, %lu parked blocks freed",
+                 "allocations took one back, %lu parked blocks freed; %lu allocations noted "
+                 "(%lu over another's live note, %lu with no entry free)",
                  (unsigned long)parked,
                  (unsigned long)__atomic_load_n(&g_o2n_park.taken, __ATOMIC_RELAXED),
-                 (unsigned long)__atomic_load_n(&g_o2n_park.released, __ATOMIC_RELAXED));
+                 (unsigned long)__atomic_load_n(&g_o2n_park.released, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&g_o2n_park.noted, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&g_o2n_park.evicted, __ATOMIC_RELAXED),
+                 (unsigned long)__atomic_load_n(&g_o2n_park.unnoted, __ATOMIC_RELAXED));
     }
     uint64_t waits = __atomic_load_n(&c->oom_waits, __ATOMIC_RELAXED);
     if (waits) {

@@ -245,6 +245,10 @@ void o2n_park_note(const void *allocator, uint64_t size, uint64_t align, uint64_
         if (!word_cas(e, &w, with_state(w, O2N_PARK_WRITING))) {
             continue;
         }
+        __atomic_add_fetch(&g_o2n_park.noted, 1, __ATOMIC_RELAXED);
+        if (s != O2N_PARK_EMPTY) {
+            __atomic_add_fetch(&g_o2n_park.evicted, 1, __ATOMIC_RELAXED);
+        }
         e->addr = a;
         e->size = size;
         e->align = align;
@@ -257,4 +261,5 @@ void o2n_park_note(const void *allocator, uint64_t size, uint64_t align, uint64_
                          __ATOMIC_RELEASE);
         return;
     }
+    __atomic_add_fetch(&g_o2n_park.unnoted, 1, __ATOMIC_RELAXED);
 }
