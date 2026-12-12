@@ -11,6 +11,7 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Pokopia
 - Mario Tennis Fever
 - Fast Fusion
+- Mewgenics
 
 Other games are untested.
 

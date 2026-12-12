@@ -9,8 +9,8 @@ calls and services, and the graphics.
 ### Which games work?
 
 Those with a profile in [`games/`](../games/): Pokopia and Mario Tennis
-Fever, and Fast Fusion (in progress). Expect frame-rate drops and some
-visual errors. Other games are untested.
+Fever, and Fast Fusion and Mewgenics (in progress). Expect frame-rate drops
+and some visual errors. Other games are untested.
 
 ### Does it work on stock firmware?
 

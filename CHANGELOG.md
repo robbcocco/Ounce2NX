@@ -3,6 +3,45 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.4.1-mewgenics
+
+Ounce2NX 0.1.4.1 with Mewgenics and the macOS build. Build your titles
+again for this version.
+
+### New
+
+- Mewgenics: a profile for the base game. On an overclocked Switch 1 (CPU
+  1785 MHz, GPU 768 MHz) it loads in about 75 seconds and plays at 30 fps,
+  with drops in the heaviest battles.
+- Mewgenics: new setting **Resolution**, from 960x540 to the game's
+  1920x1080 (1320x742 by default). With dynamic resolution on, the
+  resolution moves between 1280x720 and the lowest resolution (1024x576 by
+  default) to hold 30 fps.
+- Games that need more memory than a Switch 1 has can keep running: what
+  does not fit is compressed in memory, and the rest goes to a swap file
+  on the SD card. A profile sets both sizes (`swap_mib`, `swap_ram_mib`).
+- Large blocks a game frees give their memory back at once, and graphics
+  memory made again over the same block reuses its GPU mapping
+  (`free_drop`). Mewgenics makes and frees such blocks several times a
+  frame.
+- macOS on Apple silicon: the desktop app and the prebuilt tools, and
+  copies to the SD card over USB from hekate's USB mass storage.
+- The shader extractor and translator are faster, and a stopped build
+  continues where it stopped.
+
+### Fixed
+
+- A game's graphics calls no longer fail when the console goes to sleep.
+- A system call in progress keeps the buffers the game sent with it.
+- Dynamic resolution no longer stays low after a single slow frame (a
+  swap stall, a change of size): only slow frames in a row lower it, and
+  it tries a larger size again sooner.
+
+### Changed
+
+- The log file is written to the SD card every 5 seconds instead of ten
+  times a second; error lines still go at once.
+
 ## 0.1.4.1
 
 Build your titles again for this version.
