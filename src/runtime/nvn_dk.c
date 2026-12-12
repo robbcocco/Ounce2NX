@@ -3182,6 +3182,11 @@ static void gb_status(void)
 static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_t size)
 {
     bool lazy = o2n_commit_inside(&g_o2n_commit, addr);
+    if (lazy) {
+        /* The GPU writes without a fault: chunks the swap read back and
+           keeps a copy of (o2n/commit.h clean) become writable first. */
+        o2n_commit_writable(&g_o2n_commit, addr, size);
+    }
     uint64_t gb = lazy ? 0 : gb_need(addr, size);
     uint64_t need = (lazy ? o2n_commit_unmapped(&g_o2n_commit, addr, size) : 0) + gb;
     if (!need) {
@@ -3209,14 +3214,17 @@ static uint32_t gpu_commit(NvnPoolHost *h, uint32_t slot, uint64_t addr, uint64_
             svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
         }
     }
-    /* Then the swap (o2n/swap.h): asked for room, and waited for (up to
-       2 s) only when even GPU_SWAP_HEADROOM would not be left. The map
-       goes ahead into the rest of the headroom: a game that loads faster
-       than the swap keeps up drew from the stand-in block, as white flashes
-       in Mewgenics' loading, and its threads wait for the swap anyway. */
+    /* Then the swap (o2n/swap.h): asked for room, and waited for only when
+       even GPU_SWAP_HEADROOM would not be left, until that much is free (up
+       to 10 s: a block refused leaves what uses it on the stand-in, white
+       flashes in Mewgenics' loading, where a wait only stalls a frame). The
+       map goes ahead into the rest of the headroom: the game's threads wait
+       for the swap anyway. */
     if (used + need + GPU_MAP_HEADROOM > total) {
         bool tight = used + need + GPU_SWAP_HEADROOM > total;
-        if (o2n_swap_room(need + GPU_MAP_HEADROOM + (32ull << 20), tight ? 2000 : 0)) {
+        uint64_t want = tight ? need + GPU_SWAP_HEADROOM + (16ull << 20)
+                              : need + GPU_MAP_HEADROOM + (32ull << 20);
+        if (o2n_swap_room(want, tight ? 10000 : 0)) {
             svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
         }
     }

@@ -22,19 +22,24 @@
  *    the copies (LZ4), half of them on the compressing helper meanwhile,
  *    into the compressed range below the runtime's side range ([lazy_zpool,
  *    lazy_side), o2n/gate.h), mapping only the 4 KiB pages each needs. A
- *    chunk that does not get smaller goes to the file as it is.
- *  - on (the file thread): past swap_ram_mib of compressed chunks it
- *    writes those that went out first to the file, still compressed, and
- *    unmaps them, while the swap thread goes on with the game's faults. It
- *    writes in small pieces and lets the swap thread's reads of the file go
- *    first.
+ *    chunk that does not get smaller goes to the file as it is. A clean
+ *    chunk (below) goes out as it is: its copy still serves.
+ *  - on (the file thread): past swap_ram_mib of compressed chunks it gives
+ *    back the copies in memory of clean chunks, those that came back first,
+ *    then writes those that went out first to the file, still compressed,
+ *    and unmaps them, while the swap thread goes on with the game's faults.
+ *    It writes in small pieces and lets the swap thread's reads of the file
+ *    go first.
  *  - in (the swap thread): a fault on a swapped chunk (commit_asm.s) or
  *    o2n_commit_range on one (an SVC's buffer, an NVN pool) asks for it;
  *    the thread decompresses it (reading it from the file first if it is
  *    there) with the swapped chunks after it (the game reads on where it
  *    read) that are in memory or follow it in the file, unless memory is
- *    short, then, with the game paused, maps them, copies them in and marks
- *    them mapped, so no thread sees one half filled.
+ *    short, then, with the game paused, maps them, copies them in, makes
+ *    them read-only and clean (o2n/commit.h: their copies stay until a
+ *    write) and marks them mapped, so no thread sees one half filled. A
+ *    chunk wanted again soon after it went out counts as younger for a
+ *    while.
  *
  * A zero fill over a swapped chunk, or a chunk the NVN code drops, leaves it
  * no longer swapped (its content is not wanted); its memory and its place in

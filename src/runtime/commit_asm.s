@@ -17,7 +17,9 @@
  *  - a translation fault in a chunk already marked mapped maps the chunk
  *    again (pages a reclaim unmapped) and resumes, waiting before later
  *    retries; a permission fault inside the heap (a reclaim's read-only
- *    moment) is retried the same way;
+ *    moment) is retried the same way, unless the chunk is clean (read back
+ *    by the swap, which keeps its copy): its bit is cleared, the chunk made
+ *    writable and the write resumed;
  *  - a translation fault in a chunk the runtime gave back from a GPU-only
  *    pool (o2n/giveback.h, g_o2n_gb) maps that chunk again, clears its bit
  *    and resumes: the game's CPU should never touch such a pool, but if it
@@ -76,6 +78,7 @@
 #define C_SWAPPED    0x870
 #define C_SWAP_FAULT 0x878
 #define C_SWAP_BELL  0x880
+#define C_CLEAN      0x888
 #define SWAP_STEP_NS 200000          /* 200 us */
 #define OOM_TRIES    400             /* O2N_COMMIT_OOM_TRIES */
 #define RC_NOMEM     0xd001          /* O2N_COMMIT_RC_NOMEM; RC_LIMIT is 0x10801 */
@@ -145,6 +148,72 @@ __wrap___libnx_exception_entry:
     sub     x6, x2, x3
     cmp     x6, x5
     b.hs    90f
+
+    /* Or a clean chunk (o2n/commit.h): read back by the swap, read-only
+       while the swap keeps its copy. Its bit is cleared first (the copy is
+       then not used again), then the chunk is made writable and the write
+       resumed; if that fails, the bit is set again and the fault counts as
+       a repeat, which tries again. A clear bit is a reclaim's moment, as
+       above. */
+    ldr     x5, [x4, #C_CLEAN]
+    cbz     x5, 4f
+    ldr     w7, [x4, #C_SHIFT]
+    lsr     x8, x6, x7              /* chunk index */
+    lsr     x3, x8, #6
+    add     x5, x5, x3, lsl #3
+    mov     x3, #1
+    lsl     x3, x3, x8              /* 1 << (idx % 64) */
+46: ldaxr   x6, [x5]
+    tst     x6, x3
+    b.eq    47f
+    bic     x6, x6, x3
+    stlxr   w7, x6, [x5]
+    cbnz    w7, 46b
+    ldr     x3, [x4, #C_BASE]
+    ldr     w7, [x4, #C_SHIFT]
+    lsl     x6, x8, x7
+    add     x6, x3, x6              /* chunk address */
+    mov     x5, #1
+    lsl     x5, x5, x7              /* chunk size */
+    sub     sp, sp, #0x70           /* x0..x2, x8 (the crash path and the repeats want
+                                       them), x9..x17 (an SVC return clears x8..x17) */
+    stp     x0, x1, [sp, #0x00]
+    stp     x2, x8, [sp, #0x10]
+    stp     x9, x10, [sp, #0x20]
+    stp     x11, x12, [sp, #0x30]
+    stp     x13, x14, [sp, #0x40]
+    stp     x15, x16, [sp, #0x50]
+    str     x17, [sp, #0x60]
+    mov     x0, x6
+    mov     x1, x5
+    mov     w2, #3                  /* Perm_Rw */
+    svc     #0x02                   /* SetMemoryPermission */
+    mov     w6, w0
+    ldp     x0, x1, [sp, #0x00]
+    ldp     x2, x8, [sp, #0x10]
+    ldp     x9, x10, [sp, #0x20]
+    ldp     x11, x12, [sp, #0x30]
+    ldp     x13, x14, [sp, #0x40]
+    ldp     x15, x16, [sp, #0x50]
+    ldr     x17, [sp, #0x60]
+    add     sp, sp, #0x70
+    cbz     w6, 7f                  /* resume */
+    load_state x4                   /* still read-only: clean again if still mapped */
+    ldr     x5, [x4, #C_BITMAP]     /* (dropped meanwhile, it is not), then a repeat */
+    lsr     x3, x8, #6
+    ldr     x6, [x5, x3, lsl #3]
+    lsr     x6, x6, x8
+    tbz     x6, #0, 4f
+    ldr     x5, [x4, #C_CLEAN]
+    add     x5, x5, x3, lsl #3
+    mov     x3, #1
+    lsl     x3, x3, x8
+48: ldaxr   x6, [x5]
+    orr     x6, x6, x3
+    stlxr   w7, x6, [x5]
+    cbnz    w7, 48b
+    b       4f
+47: clrex
     b       4f
 
 3:  load_state x4
