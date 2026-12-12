@@ -65,9 +65,10 @@ void o2n_alloc_entry(void);
 /* From o2n_free_entry, before the original Free(allocator, p): true when
    the block is parked (the original is not run then). */
 bool o2n_free_drop(const void *allocator, void *p);
-/* From o2n_alloc_entry, for O2N_PARK_MIN bytes or more (hook_asm.s has the
-   value too): a parked block for this call site, size and alignment, or
-   NULL. lr and fp are the caller's return address and frame record. */
+/* From o2n_alloc_entry, for O2N_PARK_MIN bytes or more, or page-aligned
+   allocations of at least one page (hook_asm.s has the values too): a parked
+   block for this call site, size and alignment, or NULL. lr and fp are the
+   caller's return address and frame record. */
 void *o2n_park_take(const void *allocator, uint64_t size, uint64_t align, uint64_t lr,
                     uint64_t fp);
 /* From o2n_alloc_entry, after the original Allocate returned block. */
@@ -75,7 +76,8 @@ void o2n_park_note(const void *allocator, uint64_t size, uint64_t align, uint64_
                    uint64_t fp, void *block);
 
 #define O2N_PARK_MIN (1ull << 20)
-#define O2N_PARK_N 64u
+#define O2N_PARK_ALIGN_MIN (1ull << 12)
+#define O2N_PARK_N 128u
 /* Return addresses recorded for each noted allocation: deep enough to tell
    apart sibling pool helpers (e.g. SDL's 0x12 vs 0x22 transfer pools). */
 #define O2N_PARK_SITE_N 6u

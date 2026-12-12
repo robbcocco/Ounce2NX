@@ -180,9 +180,11 @@ o2n_free_entry:
 
 // nn::mem::StandardAllocator::Allocate(this, size, alignment), from its
 // hook veneer (include/o2n/freedrop.h): while the drop is on, for
-// O2N_PARK_MIN (1 MiB) or more, a parked block from o2n_park_take(this,
-// size, alignment, lr, fp), else the original's block, noted by
-// o2n_park_note; smaller sizes go straight to the original.
+// O2N_PARK_MIN (1 MiB) or more, or page-aligned (>= 4 KiB) allocations of
+// at least one page (e.g. small transient NVN pools), a parked block from
+// o2n_park_take(this, size, alignment, lr, fp), else the original's block,
+// noted by o2n_park_note; ordinary small allocations go straight to the
+// original.
     .global o2n_alloc_entry
     .type o2n_alloc_entry, %function
     .balign 16
@@ -191,9 +193,13 @@ o2n_alloc_entry:
     add  x16, x16, :lo12:g_o2n_free_drop
     ldr  w17, [x16, #8]         // on
     cbz  w17, 1f
-    cmp  x1, #0x100, lsl #12    // O2N_PARK_MIN
+    cmp  x1, #0x100, lsl #12    // O2N_PARK_MIN (1 MiB)
+    b.hs 3f
+    cmp  x2, #0x1, lsl #12      // O2N_PARK_ALIGN_MIN (4 KiB)
     b.lo 1f
-    stp  x29, x30, [sp, #-0x40]!
+    cmp  x1, #0x1, lsl #12      // at least one page
+    b.lo 1f
+3:  stp  x29, x30, [sp, #-0x40]!
     mov  x29, sp
     stp  x0, x1, [sp, #0x10]
     stp  x2, x18, [sp, #0x20]
