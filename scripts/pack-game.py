@@ -52,6 +52,7 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import o2n_profile  # noqa: E402 (scripts/o2n_profile.py)
+import o2n_nso  # noqa: E402 (scripts/o2n_nso.py)
 APP_MIN = 0x0100000000010000
 APP_MAX = 0x01FFFFFFFFFFFFFF
 FOLDER_RE = re.compile(r"[A-Za-z0-9._\-]{1,64}")
@@ -302,6 +303,20 @@ def icon_stamp(path):
     return sha256_of(path) if path else None
 
 
+def check_runtime_uam(nso):
+    """Refuses a runtime built with the stock uam: its present upscalers, the
+    scene FXAA and the DLSS stand-in's filter are off, which no NSP should
+    ship by mistake. O2N_STOCK_UAM=1 packs it anyway."""
+    try:
+        stock = o2n_nso.built_with_stock_uam(nso)
+    except (OSError, ValueError) as e:
+        die("%s cannot be read (%s)" % (nso, e))
+    if stock and os.environ.get("O2N_STOCK_UAM") != "1":
+        die("%s was built without Ounce2NX's uam, so its upscalers are off: build "
+            "external/bin/o2n-uam (scripts/build-shader-tools.sh --uam-only), then run "
+            "'make' again (O2N_STOCK_UAM=1 packs it anyway)" % nso)
+
+
 def cmd_pack(args):
     if len(args) != 1:
         die("usage: pack <profile>")
@@ -312,6 +327,7 @@ def cmd_pack(args):
     nso = os.path.join(REPO, "build", "o2n-game.nso")
     if not os.path.isfile(nso):
         die("%s is missing; run 'make' first" % nso)
+    check_runtime_uam(nso)
     npdmtool = host_tool("npdmtool")
     nacptool = host_tool("nacptool")
     hac = os.environ.get("O2N_HACBREWPACK") or host_tool("hacbrewpack", devkitpro=False)
@@ -319,7 +335,8 @@ def cmd_pack(args):
         hac = shutil.which("hacbrewpack") or ""
     if not hac:
         die("hacbrewpack not found; run scripts/build-hacbrewpack.sh or set O2N_HACBREWPACK")
-    keys = os.environ.get("O2N_KEYS") or os.path.expanduser("~/.switch/prod.keys")
+    keys = o2n_profile.user_path(os.environ.get("O2N_KEYS", "")) or \
+        os.path.expanduser("~/.switch/prod.keys")
     if not os.path.isfile(keys):
         die("keyset not found at %s; set O2N_KEYS to a keyset from your own console" % keys)
 

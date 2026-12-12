@@ -37,7 +37,7 @@ shader-tools:
 
 # The profiles' cave code (games/*/asm) against the .ini files
 # scripts/o2n_cave.py made from it. Needs devkitA64.
-CAVE_SRC := $(wildcard games/*/asm/*.s games/*/versions/*/asm/*.s)
+CAVE_SRC := $(wildcard games/*/asm/*.s games/*/versions/*/asm/*.s games/*/parked/asm/*.s)
 check-cave:
 	python3 -I scripts/o2n_cave.py --check $(CAVE_SRC) && echo "check-cave: $(words $(CAVE_SRC)) source(s) match"
 

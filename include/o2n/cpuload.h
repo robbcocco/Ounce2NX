@@ -22,8 +22,10 @@ enum {
 };
 
 /* The longest call's origin: the SVC wrapper's caller, then return
-   addresses from the game's frame chain. */
-#define O2N_FW_DEPTH 5
+   addresses from the game's frame chain. Eight reach past a game's frame
+   function to the code that called it (in Mario Tennis: the wait in END,
+   END, the game step, then the loop that runs the scene). */
+#define O2N_FW_DEPTH 8
 
 typedef struct {
     /* Sums since the start (the reader keeps its own last copy). */

@@ -94,7 +94,9 @@ class ShaderPerformance(unittest.TestCase):
         want = engine.extractor_identity(str(SHADERS / "o2n_shextract.py"))
         self.assertEqual(want, {"extract_format": extract.EXTRACT_FORMAT})
         for digest in engine.EXTRACT_FORMAT_1:
-            self.assertTrue(engine.same_extractor({"extractor": digest}, want))
+            # The hash stamps of the format 1 extractor: format 1 only.
+            self.assertTrue(engine.same_extractor({"extractor": digest}, {"extract_format": 1}))
+            self.assertFalse(engine.same_extractor({"extractor": digest}, want))
         self.assertFalse(engine.same_extractor({"extract_format": -1}, want))
         with patch.dict(os.environ, O2N_SHADER_JOBS=" 4 "):
             self.assertEqual(engine.shader_job_options(), ["-j", "4"])

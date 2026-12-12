@@ -24,6 +24,7 @@
  * targets of the full size.
  */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -102,6 +103,80 @@ static inline uint64_t o2n_fps_limit_wait(O2nFpsLimit *l, uint64_t now)
     uint64_t wait = now < l->next ? l->next - now : 0;
     l->next += l->interval;
     return wait;
+}
+
+/* The present_pacing setting (nvn.c present_pace): the sleep after each
+   present. The service thread's wait for a swapchain image says how long a
+   frame was done before the display took it; the waits of one frame and
+   the next differ by the game's own ups and downs, so the sleep keeps a
+   margin under the shortest of them instead of following each one:
+    - every O2N_PACE_WINDOW waits it grows by half of what the shortest wait
+      of them had over O2N_PACE_AIM_US, O2N_PACE_STEP_US at most;
+    - a wait under O2N_PACE_LOW_US, or a present late for its refresh,
+      halves it (once in O2N_PACE_COOL presents: what the waits say is up to
+      two presents old) and keeps it from growing for O2N_PACE_HOLD
+      presents;
+    - it stays at three quarters of the frame at most. */
+#define O2N_PACE_WINDOW 30u
+#define O2N_PACE_AIM_US 3000u
+#define O2N_PACE_LOW_US 1500u
+#define O2N_PACE_STEP_US 2000u
+#define O2N_PACE_HOLD 90u
+#define O2N_PACE_COOL 3u
+typedef struct {
+    uint32_t d_us;     /* the sleep now */
+    uint32_t min_us;   /* the shortest wait in the window so far */
+    uint32_t n;        /* waits in the window so far */
+    uint32_t hold;     /* presents before the sleep may grow again */
+    uint32_t cool;     /* presents before the sleep may halve again */
+    uint32_t backoffs; /* halvings so far */
+} O2nPace;
+
+/* The window starts again (a present long after the last: a freeze, a
+   load). The sleep stays. */
+static inline void o2n_pace_restart(O2nPace *p)
+{
+    p->n = 0;
+}
+
+/* One present: has_wait with wait_us, a wait the sleep has not seen yet;
+   late, the present came after its refresh; period_us, the frame. Returns
+   the sleep. */
+static inline uint32_t o2n_pace_step(O2nPace *p, bool has_wait, uint64_t wait_us, bool late,
+                                     uint32_t period_us)
+{
+    if (p->hold) {
+        p->hold--;
+    }
+    if (p->cool) {
+        p->cool--;
+    }
+    if (late || (has_wait && wait_us < O2N_PACE_LOW_US)) {
+        if (!p->cool && p->d_us) {
+            p->d_us /= 2u;
+            p->backoffs++;
+            p->cool = O2N_PACE_COOL;
+        }
+        p->hold = O2N_PACE_HOLD;
+        p->n = 0;
+    } else if (has_wait) {
+        uint32_t w = wait_us > 0xffffffffu ? 0xffffffffu : (uint32_t)wait_us;
+        if (!p->n || w < p->min_us) {
+            p->min_us = w;
+        }
+        if (++p->n >= O2N_PACE_WINDOW) {
+            if (!p->hold && p->min_us > O2N_PACE_AIM_US) {
+                uint32_t g = (p->min_us - O2N_PACE_AIM_US) / 2u;
+                p->d_us += g > O2N_PACE_STEP_US ? O2N_PACE_STEP_US : g;
+            }
+            p->n = 0;
+        }
+    }
+    uint32_t cap = period_us / 4u * 3u;
+    if (p->d_us > cap) {
+        p->d_us = cap;
+    }
+    return p->d_us;
 }
 
 /* Runtime (src/runtime/saltynx.c). At boot, before game entry: logs whether

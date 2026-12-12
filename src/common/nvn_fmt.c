@@ -194,6 +194,17 @@ void o2n_nvn_set_api_minor(int32_t minor)
     g_api_minor = minor;
 }
 
+/* Item 0x15 (game.ini nvn_command_min). Mario Tennis sets each command
+   buffer up with a first block of this size, sets it up again from that
+   block for every round of recordings, and takes its GPU memory allocator's
+   lock for every block more. */
+static int32_t g_cmd_min = 512;
+
+void o2n_nvn_set_command_min(uint32_t bytes)
+{
+    g_cmd_min = (int32_t)bytes;
+}
+
 typedef struct {
     uint16_t item;
     int32_t value;
@@ -221,7 +232,7 @@ static const Info g_info[] = {
     {0x12, 256},                             /* RESERVED_SAMPLER_DESCRIPTORS */
     {0x13, DK_CMDMEM_ALIGNMENT},             /* COMMAND_BUFFER_COMMAND_ALIGNMENT */
     {0x14, 8},                               /* COMMAND_BUFFER_CONTROL_ALIGNMENT */
-    {0x15, 512},                             /* COMMAND_BUFFER_MIN_COMMAND_SIZE */
+    /* 0x15 COMMAND_BUFFER_MIN_COMMAND_SIZE: g_cmd_min (o2n_nvn_device_info). */
     {0x16, 256},                             /* COMMAND_BUFFER_MIN_CONTROL_SIZE */
     {0x19, 4096},                            /* SHADER_SCRATCH_MEMORY_ALIGNMENT */
     {0x1A, 16384},                           /* SHADER_SCRATCH_MEMORY_GRANULARITY */
@@ -378,6 +389,10 @@ bool o2n_nvn_device_info(uint32_t item, int32_t *out)
     }
     if (item == 1) {
         *out = g_api_minor;
+        return true;
+    }
+    if (item == 0x15) {
+        *out = g_cmd_min;
         return true;
     }
     for (unsigned i = 0; i < sizeof(g_info) / sizeof(g_info[0]); i++) {

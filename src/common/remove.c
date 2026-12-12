@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "o2n/gsfold.h"
 #include "o2n/nvn_pack.h"
 #include "o2n/romfs.h"
 
@@ -265,6 +266,7 @@ int o2n_remove_plan(const char *root, const char *folder, const char *title, uin
         }
         add_file(&b, O2N_RM_PACK, game, O2N_PACK_FIX_NAME);
         add_file(&b, O2N_RM_PACK, game, O2N_SBUF_NAME);
+        add_file(&b, O2N_RM_PACK, game, O2N_GSFOLD_NAME);
         add_file(&b, O2N_RM_PACK, game, O2N_WARM_NAME);
     }
     if (parts & O2N_RM_BIT(O2N_RM_FIX)) {

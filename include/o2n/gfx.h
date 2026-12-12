@@ -61,6 +61,16 @@ typedef struct {
     bool draw_dump_sticks; /* draw_dump_sticks setting: both sticks start a draw dump */
     uint64_t record_buf; /* video_capture: the recording buffer set aside at boot, 0 if none */
     uint64_t limit_ticks; /* fps_limit: ticks the presenting thread slept so far */
+    /* present_pacing: ticks the presenting thread slept after presents so
+       far (in limit_ticks too), the presents it slept after, its sleep now
+       (microseconds) and how many times it halved the sleep so far. */
+    uint64_t pace_ticks, pace_presents;
+    uint32_t pace_now_us, pace_backoffs;
+    /* The service thread's last wait for a swapchain image in a game
+       present (ticks), and how many such waits there were so far (nvn_dk.c
+       present_frame; present pacing reads them). */
+    uint64_t acq_wait;
+    uint32_t acq_seq;
     uint64_t present_cpu; /* CPU ticks the presenting thread ran between its presents so far */
     /* With the present gate: CPU ticks the gate's thread ran from the start
        of each shown frame (the gate's hook) to its present, so far. A frame
@@ -176,6 +186,28 @@ void o2n_nvn_pool_spans(void (*fn)(void *ctx, uint64_t addr, uint64_t size), voi
 void o2n_nvn_pgate_setup(uint32_t fps_limit, uint32_t k_max, const uint64_t *keep, uint32_t n);
 void o2n_nvn_present_gate(uint64_t *reg);
 
+/* frame_steps (o2n/pgate.h, o2n/config.h). Setup: boot, before the game,
+   with the fps_limit setting and the line's max<k> (0: none). The hook: a
+   frame in which the game runs several of its steps begins on the thread
+   that presents; *reg becomes its steps, or 0 when the present gate began
+   that frame as not shown (the frame stays the gate's). The present that
+   ends a frame of steps is held for the refreshes fps_limit asks for (the
+   probe veneer of the line's instruction, o2n/gamelog.h). With *reg >> 32
+   at O2N_STEPS_ASK_NOW (any thread) *reg becomes the steps of the frame in
+   progress; at O2N_STEPS_ASK_ONE a frame of one step begins and *reg
+   becomes 0. */
+void o2n_nvn_frame_steps_setup(uint32_t fps_limit, uint32_t k_max);
+void o2n_nvn_frame_steps(uint64_t *reg);
+
+/* gpu_swapchain_images: screen images of each game window, 2..4; 0 as many
+   as the window has textures (2 or 3). Boot, before the game makes its
+   windows. */
+void o2n_nvn_set_swapchain_images(uint32_t n);
+
+/* present_pacing (o2n/config.h; nvn.c present_pace): set at boot. */
+void o2n_nvn_set_present_pacing(bool on);
+bool o2n_nvn_present_pacing(void);
+
 /* scene_gpu_time (o2n/config.h). Setup: boot, before the game, with the
    frame rate dynamic resolution aims for (the fps limit, or with the present
    gate the rate of its least k; 0: dynamic resolution is off, the hook
@@ -218,10 +250,20 @@ void o2n_nvn_set_barrier_l2(uint32_t mode);
 /* gpu_bind_cache (o2n/config.h, O2N_BIND_CACHE_*). Boot, before the game. */
 void o2n_nvn_set_bind_cache(uint32_t mode);
 
+/* gpu_gs_fold (o2n/config.h, O2N_GS_FOLD_*). Boot, before the game. */
+void o2n_nvn_set_gs_fold(uint32_t mode);
+
 
 /* gpu_async_submit (o2n/config.h): queued queue work on or off. Boot, before
    the game, with the service thread up. */
 void o2n_nvn_set_async_submit(bool on);
+
+/* gpu_render_condition (o2n/config.h, O2N_RENDER_COND_*). Boot, before the
+   game. */
+void o2n_nvn_set_render_cond(uint32_t mode);
+
+/* gpu_sync_ahead (o2n/config.h, O2N_SYNC_AHEAD_*). Boot, before the game. */
+void o2n_nvn_set_sync_ahead(uint32_t mode);
 
 /* gpu_clear_skip (o2n/config.h, O2N_CLEAR_SKIP_*). Boot, before the game. */
 void o2n_nvn_set_clear_skip(uint32_t mode);

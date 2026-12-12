@@ -18,6 +18,8 @@
 #include <stdint.h>
 
 #include "o2n/gfx.h"
+#include "o2n/gsfold.h"
+#include "o2n/held.h"
 #include "o2n/nvn_abi.h"
 #include "o2n/nvn_cmd.h" /* IWYU pragma: export */
 #include "o2n/pgate.h"
@@ -192,6 +194,7 @@ enum {
     ST_DISCARD_DS,
     ST_RESOLVE_DEPTH,
     ST_PROVOKING, /* mode: 0 first vertex, 1 last (NVN2) */
+    ST_RENDER_COND, /* NVN mode (0 draw while equal, 1 while not), address low, high */
 };
 
 typedef struct {
@@ -376,12 +379,14 @@ extern NvnCensus g_nvn_census[NVN_CENSUS_POOLS];
    NVN_REG_PAGE entries is taken for each range of ids the game registers
    in (one title registers its loaded textures at low ids and its frame
    targets in a ring near id 0x1cb00; a table hashed by id lost the low
-   ones). A handle's id has 20 bits. */
+   ones). A handle's id has 20 bits. 20 bytes an entry: 2.5 MiB for
+   textures, 640 KiB for images (96 and 24 pages ran out in two titles,
+   and the render size stretch looks its source up here). */
 #define NVN_REG_IDS (1u << 20)
 #define NVN_REG_PAGE_BITS 8u
 #define NVN_REG_PAGE (1u << NVN_REG_PAGE_BITS)
-#define NVN_REG_TEX_PAGES 96u /* 24576 texture ids */
-#define NVN_REG_IMG_PAGES 24u /* 6144 image ids */
+#define NVN_REG_TEX_PAGES 512u /* 131072 texture ids: one title's whole pool (0x20000) */
+#define NVN_REG_IMG_PAGES 128u /* 32768 image ids (one title used more than 6144) */
 typedef struct {
     uint32_t slot; /* texture slot, 0 none */
     NvnView view;
@@ -506,6 +511,9 @@ typedef struct {
     /* Fences of this sync queued by game threads, and of those the ones
        the service thread has run (queued queue work, NvnPost). */
     uint32_t posted, done;
+    /* Its last fence was queued by the present gate's thread in a frame
+       that is shown (gpu_sync_ahead: nvn_dk.c sync_poll). */
+    uint32_t ahead;
 } NvnSyncHost;
 
 /* What a translated shader binds, from the shader pack. */
@@ -546,6 +554,15 @@ typedef struct {
        logged that a program needs more than it forwards. */
     uint32_t attr_in, attr_out;
     uint8_t gs_pt, gs_short;
+    /* The hardware header's system values: a pixel shader's inputs (byte
+       0x17: bit 0 primitive id, 1 layer, 2 viewport index); another
+       stage's outputs (byte 0x35: the same bits, 3 point size) and clip
+       distances (byte 0x48). For the geometry shader fold (nvn_dk.c
+       fold_*). */
+    uint8_t sv_in, sv_out, clip_out;
+    /* A pass-through geometry shader's fold recipe (o2n/gsfold.h, the
+       pack's shaders.gsfold), NULL none. */
+    const O2nGsFold *fold;
     NvnC2Tex c2tex[]; /* nc2tex of them, allocated with the shader */
 } NvnShader;
 
@@ -620,6 +637,11 @@ typedef struct {
     /* Dynamic state the replay applies itself: depth clamp (ORed into each
        rasterizer state), render / compute / copy disabled (1: skip them). */
     uint8_t depth_clamp, render_off, compute_off, copy_off;
+    /* SetRenderEnableConditional: the 3D engine's condition mode (3 or 4;
+       0 none) and its counters' address, set again at each list's start
+       and taken off at its end (nvn_dk.c replay_list). */
+    uint8_t cond_mode;
+    uint64_t cond_addr;
     /* NVN2 SetProvokingVertexMode: 0 as the polygon state says, 1 the first
        vertex, 2 the last (nvn_dk.c rast_bind). */
     uint8_t provoking;
@@ -643,6 +665,23 @@ typedef struct {
        clear leaves out a target whose slot holds another texture now. */
     uint32_t last_rt_gen[9];
     DkScissor sc0;
+    /* For the geometry shader fold (nvn_dk.c fold_*): every scissor as the
+       game set it (deko3d's first ones are 0 to 0xFFFF), the viewports it
+       set (bit = index), and the layers of the bound targets (the fewest
+       of any of them; 0 none bound). */
+    DkScissor sc[16];
+    uint16_t vp_set;
+    uint16_t rt_layers;
+    uint32_t vp_swz[16]; /* each viewport's swizzle as ST_VIEWPORT_SWIZZLE words */
+    /* The draw being sent: 0 as it is, else its copies (each one's
+       viewport and layer). fold_live: viewport 0, scissor 0 or the layer
+       register hold a copy's values (then fold_hw_vp: whose viewport and
+       scissor, fold_hw_layer: the register's value); gs_off: the fold
+       left the geometry stage empty. */
+    uint8_t fold_n, fold_live, gs_off, fold_hw_vp;
+    uint8_t fold_vp[16];
+    uint16_t fold_layer[16];
+    uint32_t fold_hw_layer;
     /* The bound depth/stencil state (have_ds: one was bound since the
        queue was made) and whether the depth bounds test is on, for
        nvn_dk.c scene_stretch_find. */
@@ -651,6 +690,9 @@ typedef struct {
     /* Set at each submit (nvn_dk.c submit): whether the present gate is on
        (it never changes after the setup; read once a submit, not a record). */
     uint8_t pgate;
+    /* State a frame not shown set and the GPU has not got yet (nvn_dk.c
+       held_send): empty outside such a submit. */
+    O2nHeld held;
 } NvnReplayState;
 
 typedef struct {
@@ -675,8 +717,9 @@ typedef struct {
 
 /* Swapchain images at most: as many as the game's window has textures
    (NVN games ask for 2 or 3), so a game that renders ahead of the display
-   (triple buffering) can. */
-#define NVN_SC_IMAGES_MAX 3
+   (triple buffering) can; 4 with gpu_swapchain_images = 4 (the Switch 1
+   NVN driver allows 4 textures in a window). */
+#define NVN_SC_IMAGES_MAX 4
 
 typedef struct {
     uint32_t used;
@@ -776,6 +819,48 @@ extern uint64_t g_live_word, g_live_moves[2]; /* the live scene size (nvn.c) */
 extern uint32_t g_live_on;
 bool nvn_pgate_on(void);
 uint32_t nvn_pgate_group(void);
+/* NC_PRESENT a[3]: bits 0..7 the refreshes the present is held for at least
+   (the present gate's group it ends; 0: none), bits 8..15 the steps of a
+   frame of several steps (frame_steps; 0: not such a frame, the hold is
+   then a gate group). */
+#define NVN_PRESENT_PACK(hold, steps) ((uint64_t)(hold) | (uint64_t)(steps) << 8)
+#define NVN_PRESENT_HOLD(a) ((uint32_t)(a) & 0xFFu)
+#define NVN_PRESENT_STEPS(a) ((uint32_t)((a) >> 8) & 0xFFu)
+/* frame_steps (nvn.c): whether game.ini has the line; the frames so far by
+   their steps, the gaps, and the least and most steps. Any thread (a log). */
+bool nvn_steps_on(void);
+void nvn_steps_counts(uint64_t by_k[O2N_PGATE_KMAX + 1], uint64_t *gaps, uint32_t *k_min,
+                      uint32_t *k_max);
+/* Frames of one step since the last call, by where the profile's code says
+   they come from (up to max places, most seen first not promised), those
+   with no place, those past the table, and frames that could take several
+   steps but the present gate began as not shown. Returns the places
+   written. The frame pacing report. */
+uint32_t nvn_steps_where_take(uint32_t *where, uint32_t *n, uint32_t max, uint32_t *none,
+                              uint32_t *other, uint32_t *skipped);
+/* The frame trace (nvn.c, diagnostics; nothing while no round runs): the
+   service thread's side. NVN_FT_SV_ACQUIRE: a present's swapchain image
+   came (a: microseconds the acquire waited, b: the image); NVN_FT_SV_REPLAY:
+   the replay of a submit ended (a: lists, b: microseconds it took). Then
+   what that replay's time held (microseconds; NVN_FT_NUS packs a count in
+   the top 8 bits): NVN_FT_SV_CPU (a: the service thread's CPU time, b: its
+   waits for command memory), NVN_FT_SV_GPU (a: its hand-offs to the GPU,
+   b: the GPU blocks it made), NVN_FT_SV_LOAD (a: its shader loads, b: their
+   reads of the shader pack). NVN_FT_SV_FRAME: a presented frame's GPU
+   timestamps were read (a: its GPU busy time, b: the time since its
+   present). nvn_ft_active: a round is being recorded. */
+enum {
+    NVN_FT_SV_ACQUIRE = 1,
+    NVN_FT_SV_REPLAY = 2,
+    NVN_FT_SV_CPU = 3,
+    NVN_FT_SV_GPU = 4,
+    NVN_FT_SV_LOAD = 5,
+    NVN_FT_SV_FRAME = 6,
+};
+#define NVN_FT_NUS(n, us)                                                                    \
+    ((uint32_t)((n) < 255u ? (n) : 255u) << 24 | (uint32_t)((us) < 0xFFFFFFu ? (us) : 0xFFFFFFu))
+void nvn_ft_service(uint32_t what, uint32_t a, uint32_t b);
+bool nvn_ft_active(void);
 
 typedef struct {
     uint32_t op;
@@ -818,10 +903,14 @@ extern NvnPost g_nvn_post;
 
 /* The GPU memory blocks the runtime gave the game, tagged with their pool's
    slot: whole-pool blocks (and a shader code pool's address, a virtual
-   pool's range) and every partial block (nvn.c, game_buf_addr). The service
-   thread writes it (o2n_nvn_gpu_span_add/drop), game threads read it. */
+   pool's range) and every partial block (nvn.c, game_buf_addr). Each keeps
+   the pool offset its block starts at, in 4 KiB units (NVN_SPAN_OFF_NONE:
+   none fits), for the CPU address of GPU memory (nvn_dk.c gpu_cpu_span).
+   The service thread writes it (o2n_nvn_gpu_span_add/drop), game threads
+   read it. */
+#define NVN_SPAN_OFF_NONE UINT32_MAX
 extern O2nSpanSet g_nvn_gpu_spans;
-void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size);
+void o2n_nvn_gpu_span_add(uint32_t slot, uint64_t gpu, uint64_t size, uint64_t off);
 void o2n_nvn_gpu_span_drop(uint32_t slot);
 /* Buffer addresses in 2 MiB the game's pool memory shares (game threads add
    up; the frame pacing report reads them): looked up, found by the index's
@@ -838,7 +927,8 @@ enum {
     NC_QUEUE_FENCE,     /* a[0] queue, a[1] sync slot */
     NC_QUEUE_WAIT,      /* a[0] queue, a[1] sync slot */
     NC_QUEUE_FINISH,    /* a[0] queue, a[1] 0 first call / 1 again; result 1: not yet */
-    NC_SYNC_POLL,       /* a[0] sync slot, a[1] timeout ns; result: NVN_SYNC_* */
+    NC_SYNC_POLL,       /* a[0] sync slot, a[1] timeout ns, a[2] 1: from the present gate's
+                           thread in a frame that is not shown; result: NVN_SYNC_* */
     NC_TEX_INIT,        /* p[0] NvnTex (filled by the caller), a[3] the game's return
                            address; out: slot in a[0] */
     NC_TEX_FINI,        /* a[0] slot */
@@ -958,7 +1048,19 @@ uint32_t o2n_nvn_service(void *call);
 DkMemBlock o2n_nvn_memblock(const DkMemBlockMaker *mm);
 uint32_t o2n_nvn_dk_errors(void);
 uint32_t o2n_nvn_cstest(DkDevice dev);
-void o2n_nvn_bench(DkDevice dev);
+/* layers_only: only the layer probes the geometry shader fold needs
+   (o2n_nvn_bench_layer_register_ok), no timing; for a boot without
+   Diagnostics whose game folds draws (o2n_nvn_gs_fold_wanted). */
+void o2n_nvn_bench(DkDevice dev, bool layers_only);
+/* Whether gpu_gs_fold is on or alternate in this boot and the pack's
+   shaders.gsfold holds at least one recipe. */
+bool o2n_nvn_gs_fold_wanted(void);
+/* Whether this boot's bench found that the layer register (0x573) puts
+   plain draws into the layers it names, alone, next to Zcull and after it
+   is put back (its layer probes); false when the probes did not run
+   (Diagnostics off and gpu_gs_fold off) or a probe was wrong. Service
+   thread. */
+bool o2n_nvn_bench_layer_register_ok(void);
 /* Present upscalers (nvn_upscale.c, o2n/upscale.h), service thread.
    o2n_up_wants: mode is on, the crop src is smaller than dst and the
    window texture's NVN format is one the passes read (and no set-up or

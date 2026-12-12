@@ -20,3 +20,6 @@ bool o2n_gpu_arena_owns(const void *p);
    after its movie, an album picture's copy after its save). Any thread, game
    threads included: the arena's spin lock, one SVC and a log line. */
 void o2n_gpu_arena_trim(void);
+/* Spill blocks of the command recorder come from the arena (o2n/nvn_cmd.h,
+   nvn_command_ask spill): sets the recorder's hooks. */
+void o2n_gpu_arena_spill_hooks(void);

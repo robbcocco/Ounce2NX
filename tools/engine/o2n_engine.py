@@ -342,8 +342,10 @@ def dkp_tool(name):
 
 
 def keys_path():
-    return os.environ.get("O2N_KEYS") or os.path.expanduser(os.path.join("~", ".switch",
-                                                                         "prod.keys"))
+    """The keyset: O2N_KEYS as typed (o2n_profile.user_path), else
+    ~/.switch/prod.keys."""
+    return profile_mod().user_path(os.environ.get("O2N_KEYS", "")) or \
+        os.path.expanduser(os.path.join("~", ".switch", "prod.keys"))
 
 
 def keys_names(path):
@@ -675,7 +677,7 @@ def read_keys(d):
         for _at, line in profile_mod().lines(d):
             k, v = [x.strip() for x in line.split("=", 1)]
             keys[k] = v
-            if k in ("patch", "code", "present_gate"):
+            if k in ("patch", "code", "present_gate", "frame_steps"):
                 patches.append(v)
     except profile_mod().ProfileError as e:
         raise Failure("bad_profile", redact(str(e)))
@@ -1244,7 +1246,8 @@ def cmd_set_local(args):
                 raise Failure("bad_value", problem)
             want[k] = "" if v == pm.MOVIE_DEFAULTS[k] else v
             continue
-        want[k] = os.path.abspath(os.path.expanduser(v)) if v else ""
+        v = pm.user_path(v)
+        want[k] = os.path.abspath(v) if v else ""
     if want.get("icon"):
         # The same rule as make game (pack-game.py), told now rather than at
         # the build.
@@ -1836,7 +1839,7 @@ def default_work_root():
 
 def work_root():
     """Where shader packs are built (O2N_WORK, else default_work_root())."""
-    w = os.environ.get("O2N_WORK") or default_work_root()
+    w = profile_mod().user_path(os.environ.get("O2N_WORK", "")) or default_work_root()
     return os.path.abspath(os.path.expanduser(w))
 
 
@@ -2396,7 +2399,7 @@ def pack_state(info, folder):
 
 COPIED_NAME = "copied.json"
 COPY_PARTS = ("title", "code", "ini", "pack", "movies", "romfs")
-COPY_TITLES = {"title": "Title (NSP)", "code": "Game code", "ini": "Game settings file",
+COPY_TITLES = {"title": "Title (NSP)", "code": "Game code", "ini": "Game patches (game.ini)",
                "pack": "Shader pack", "movies": "Movie pack", "romfs": "Game data"}
 
 
@@ -2512,6 +2515,9 @@ def copy_now(info, folder):
         now["pack"] = ([os.path.abspath(pack)] + [file_stamp(p) for p in sd.pack_parts(pack)] +
                        [file_stamp(os.path.join(pdir, sd.PACK_FIX_NAME)),
                         file_stamp(os.path.join(pdir, sd.SBUF_NAME))])
+        # Only when it is there, so records made before the table stay equal.
+        if os.path.isfile(os.path.join(pdir, sd.GSFOLD_NAME)):
+            now["pack"].append(file_stamp(os.path.join(pdir, sd.GSFOLD_NAME)))
     movies = os.path.expanduser(info["local"].get("movie_pack") or "")
     if movies and os.path.isfile(movies):
         now["movies"] = [os.path.abspath(movies), file_stamp(movies)]
@@ -3079,7 +3085,7 @@ def changed_pushes(parts):
     st = {p["id"]: p["status"] for p in parts}
     stale = ("never", "changed")
     # Without the dump (a drive not connected) the rest still goes: a new
-    # title or settings file needs no dump.
+    # title or game.ini needs no dump.
     # Each part on its own: a new pack needs no new title on the console,
     # and goes while the title is not built.
     todo = [push for pid, push in (("code", "code"), ("title", "nsp"), ("ini", "ini"),
@@ -3196,7 +3202,7 @@ LOCAL_PARTS = ("nsp", "pack", "work", "movies")
 LOCAL_TITLES = {"nsp": "Title (NSP)", "pack": "Shader pack", "work": "Shader work files",
                 "movies": "Movie pack"}
 PACK_FILES = (["shaders.pack"] + ["shaders.%d.pack" % k for k in range(1, 8)] +
-              ["shaders.fix.pack", "shaders.sbuf", "shaders.uam.json"])
+              ["shaders.fix.pack", "shaders.sbuf", "shaders.gsfold", "shaders.uam.json"])
 
 
 def app_folders(folder):

@@ -184,7 +184,7 @@ void copyChanged(const std::string& folder)
     startTask("push:" + folder + ":changed", { "push", folder, "changed" }, thenRefresh(folder));
 }
 
-// Copies everything again: the game (code, title, settings file, packs),
+// Copies everything again: the game (code, title, game.ini, packs),
 // then its data.
 void copyAll(const std::string& folder)
 {
@@ -1688,7 +1688,7 @@ class GamesTab : public brls::Box
         }
         if (id == "clocks") {
             // One choice per game, in local.ini; the copy takes it to the
-            // console in the game's settings file.
+            // console in the game's game.ini.
             clocks = new Segmented({ "Retail Performance", "Performance RAM 1600", "System Default" },
                                    0, [folder](int i) {
                                        setLocal(folder, "handheld_clocks",
@@ -1984,7 +1984,7 @@ class GamesTab : public brls::Box
         const json::Value& local = st["game"]["local"];
         std::string nsp = st["game"]["name"].str(open) + ".nsp";
         CopyState copy  = copyState(st);
-        // A built title is enough for a copy (a new title or settings file
+        // A built title is enough for a copy (a new title or game.ini
         // needs no dump); the first start needs the dump as well.
         bool canCopy    = stepDone(st, "nsp");
         bool canStart   = canCopy && stepDone(st, "dump");
@@ -2018,7 +2018,7 @@ class GamesTab : public brls::Box
             }
             fillParts(s, st);
             s.buttons[0]->setLabel(copy.any ? "Copy what changed" : "Copy to the console");
-            // A new pack or settings file can go without a title. With
+            // A new pack or game.ini can go without a title. With
             // everything copied it stays on: another SD card gets it all
             // (the engine finds out), the same one hears "Nothing to copy."
             enable(s.buttons[0], (canCopy || copy.sendable > 0 || copy.any) && copy.known &&

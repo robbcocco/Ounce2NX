@@ -67,6 +67,11 @@ bool o2n_logfile_open(const char *path)
         remove(old);
     }
     g_file = fopen(path, "w");
+    /* newlib's buffer is 1 KiB here: a file system write per KiB of lines.
+       Each pump still ends with a flush. */
+    if (g_file) {
+        setvbuf(g_file, NULL, _IOFBF, 16u << 10);
+    }
     return g_file != NULL;
 }
 

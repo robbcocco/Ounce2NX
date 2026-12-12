@@ -18,7 +18,19 @@
  * Counts follow NVN, because games position their memory rings with them:
  * GetCommandMemoryUsed counts the record bytes since the last
  * AddCommandMemory; GetControlMemoryUsed counts the entries written into the
- * last AddControlMemory block.
+ * last AddControlMemory block. Records and entries in spill blocks (below)
+ * count in neither: they are not in the game's memory.
+ *
+ * Spill blocks (nvn_command_ask = spill): a command buffer that the game
+ * finalizes and sets up again for each round of recordings (Mario Tennis's
+ * draw jobs do it each time they run) goes on in blocks of the runtime's own
+ * memory when its command or control memory runs out, instead of calling
+ * the game's memory callback (which may take a game-wide lock, in Mario
+ * Tennis for each block and again to free it). Finalize gives the blocks
+ * back: a game that finalizes its command buffers this way no longer uses
+ * their recordings then (it frees or reuses their memory at that point
+ * too). An object's first round, and a round begun with Initialize without
+ * a Finalize before it, use the game's callback.
  *
  * The record lives in place, inside the game's NVNcommandBuffer. It is
  * portable and runs on game threads (no libc).
@@ -29,6 +41,7 @@
 #include <stdint.h>
 
 #define O2N_NVN_CMD_MAGIC 0x434E5632u /* "2VNC" */
+#define O2N_NVN_CMD_DONE 0x464E5632u  /* "2VNF": finalized */
 
 /* NVNcommandBufferMemoryEvent */
 #define O2N_NVN_OUT_OF_COMMAND_MEMORY 0
@@ -42,8 +55,11 @@
 typedef void (*O2nNvnMemCb)(void *cmdbuf, int event, size_t min_size, void *data);
 
 typedef struct {
-    uint32_t magic;      /* 0x00 */
-    uint32_t recording;  /* 0x04 */
+    uint32_t magic;      /* 0x00 O2N_NVN_CMD_MAGIC; O2N_NVN_CMD_DONE after Finalize */
+    uint8_t recording;   /* 0x04 */
+    uint8_t spill_ok;    /* 0x05 this round may take spill blocks (Finalize came before) */
+    uint8_t spill_cmd;   /* 0x06 the current command memory is a spill block */
+    uint8_t spill_ctl;   /* 0x07 the current control memory is a spill block */
     uint8_t *cur;        /* 0x08 write position in the current command memory */
     uint64_t game10;     /* 0x10 left to the game: SDK code inlined into games writes here
                             (seen on NVN1 titles); the runtime never uses it */
@@ -53,25 +69,113 @@ typedef struct {
     void *cb_data;       /* 0x30 */
     void *dev;           /* 0x38 */
     uint64_t cmd_used;   /* 0x40 */
-    uint64_t cmd_size;   /* 0x48 */
+    uint32_t cmd_size;   /* 0x48 */
+    uint32_t ctl_size;   /* 0x4C */
     uint8_t *ctl;        /* 0x50 write position in the current control memory */
     uint8_t *ctl_end;    /* 0x58 */
     uint64_t ctl_used;   /* 0x60 */
-    uint64_t ctl_size;   /* 0x68 */
+    void *spill;         /* 0x68 the spill blocks taken, newest first (O2nNvnSpill) */
     uint64_t *handle;    /* 0x70 the recording's first entry (NULL: none yet) */
     uint64_t pending;    /* 0x78 a closed piece not yet written into control memory */
     int64_t copy_row;    /* 0x80 SetCopyRowStride: command buffer state */
     int64_t copy_image;  /* 0x88 SetCopyImageStride */
     uint32_t drops;      /* 0x90 records dropped for lack of memory */
-    uint32_t cb_depth;   /* 0x94 inside the game's memory callback */
+    uint16_t cb_depth;   /* 0x94 inside the game's memory callback */
+    uint16_t spill_used; /* 0x96 spill blocks in the list at spill */
+    /* 0x98 record bytes of this round's earlier command memory blocks (a
+       round: from Initialize to the next) */
+    uint32_t round;
+    /* 0x9C what the round before wrote, kept by Initialize when the object
+       was set up before, until the first command memory ask of this round
+       (g_o2n_nvn_cmd_remember) */
+    uint32_t last_round;
 } O2nNvnCmd;
 
 _Static_assert(offsetof(O2nNvnCmd, game10) == 0x10, "game-owned bytes");
+_Static_assert(offsetof(O2nNvnCmd, spill) == 0x68 && offsetof(O2nNvnCmd, round) == 0x98,
+               "layout");
+
+/* A spill block: this header, then O2N_NVN_SPILL_DATA bytes of records or
+   control entries. owner: the command buffer that took it (the list's
+   pointer lives in the game's memory, so it is checked before use). */
+typedef struct O2nNvnSpill {
+    struct O2nNvnSpill *next;
+    O2nNvnCmd *owner;
+} O2nNvnSpill;
+#define O2N_NVN_SPILL_BLOCK 1024u /* bytes of a block, its header included */
+#define O2N_NVN_SPILL_DATA (O2N_NVN_SPILL_BLOCK - (uint32_t)sizeof(O2nNvnSpill))
+#define O2N_NVN_SPILL_MAX 256u /* blocks one command buffer holds at a time */
 /* The game's NVNcommandBuffer: 0xA0 bytes in the NVN headers; a 160-byte
    record ran this title. */
 _Static_assert(sizeof(O2nNvnCmd) <= 0xA0, "NVNcommandBuffer");
 
+/* For the frame pacing report, all command buffers together: the game's
+   memory callbacks the recorder made, by event (O2N_NVN_OUT_OF_COMMAND_MEMORY,
+   O2N_NVN_OUT_OF_CONTROL_MEMORY), the clock ticks spent in them (all threads
+   added up; the longest one in ticks_max until the reader takes it), the
+   recordings ended and the record bytes written. One atomic add per
+   callback and per recording, none per record. Mario Tennis takes a
+   game-wide lock in its command memory callback (in its freezes, the
+   threads that record waited for that lock). bytes counts a block's records
+   when the game gives the next block (AddCommandMemory), so it runs one
+   block behind. */
+typedef struct {
+    uint64_t calls[2];
+    uint64_t ticks, ticks_max;
+    uint64_t recordings, bytes;
+    /* With g_o2n_nvn_cmd_remember: first asks of a round raised to what the
+       round before wrote, and the bytes asked in them. */
+    uint64_t raised, raised_bytes;
+    /* With g_o2n_nvn_cmd_spill: spill blocks taken, the record bytes
+       written into them (counted when the recorder leaves a block), and
+       asks for a block that got none (the game's callback ran instead). */
+    uint64_t spills, spill_bytes, spill_fails;
+    /* Handles the game passed to CallCommands or CopyCommands that could
+       not be called or copied, and of them those of 0 (a recording the game
+       had not ended yet, or never began). */
+    uint64_t call_fails, call_zero;
+} O2nNvnCbStats;
+extern O2nNvnCbStats g_o2n_nvn_cb_stats;
+
+/* game.ini nvn_command_ask = remember (set at boot). A game that sets up the
+   same command buffer again for each round of recordings (Initialize on the
+   object it used before, after Finalize or not; Mario Tennis's draw jobs
+   finalize theirs and set them up again each time they run)
+   and gives command memory in blocks that grow from small sizes takes its
+   GPU memory allocator's lock for each block and again to free it. With
+   this set, the first command memory ask of a round asks for what the round
+   before wrote (at most O2N_NVN_REMEMBER_MAX), so one block holds it. Off:
+   asks are the Switch 2 driver's. */
+extern bool g_o2n_nvn_cmd_remember;
+#define O2N_NVN_REMEMBER_MAX (1u << 20)
+/* game.ini nvn_command_min (set at boot): the least command memory the
+   recorder asks a game's memory callback for, in bytes; the device answers
+   the same for COMMAND_BUFFER_MIN_COMMAND_SIZE (o2n_nvn_set_command_min).
+   O2N_NVN_CMD_MIN_DEFAULT, the Switch 2 driver's, until set. */
+extern uint32_t g_o2n_nvn_cmd_min;
+#define O2N_NVN_CMD_MIN_DEFAULT 512u
+/* game.ini nvn_command_ask = spill (set at boot): spill blocks (above).
+   The game's callback still runs in a round that may take none, for a
+   record larger than a block, past O2N_NVN_SPILL_MAX blocks and when no
+   block can be had. */
+extern bool g_o2n_nvn_cmd_spill;
+/* nvn_command_ask = alternate: the runtime flips g_o2n_nvn_cmd_spill with
+   every frame pacing summary; blocks taken stay until Finalize. */
+extern bool g_o2n_nvn_cmd_spill_alt;
+/* The runtime's memory for spill blocks: alloc gives O2N_NVN_SPILL_BLOCK
+   bytes aligned to 16, or NULL; free gives one back; owns (may be unset)
+   tells whether p is memory alloc hands out. Any thread, game threads
+   included. alloc unset: no spill blocks. */
+extern void *(*g_o2n_nvn_spill_alloc)(void);
+extern void (*g_o2n_nvn_spill_free)(void *p);
+extern bool (*g_o2n_nvn_spill_owns)(const void *p);
+/* The clock for ticks (the runtime sets it); none: callbacks are not timed. */
+extern uint64_t (*g_o2n_nvn_cb_clock)(void);
+
 void o2n_nvn_cmd_init(O2nNvnCmd *c, void *dev);
+/* nvnCommandBufferFinalize: gives the spill blocks back; the object then
+   reads O2N_NVN_CMD_DONE (a later Initialize knows it was set up before). */
+void o2n_nvn_cmd_fini(O2nNvnCmd *c);
 void o2n_nvn_cmd_set_callback(O2nNvnCmd *c, O2nNvnMemCb cb);
 void o2n_nvn_cmd_set_callback_data(O2nNvnCmd *c, void *data);
 /* mem is the CPU address of the command memory (pool storage + offset). */

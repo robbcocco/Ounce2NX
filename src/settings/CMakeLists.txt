@@ -50,6 +50,12 @@ if(PLATFORM_SWITCH)
     # -march, -D__SWITCH__ and -mtp=soft.
     set(CMAKE_C_FLAGS "$CACHE{CMAKE_C_FLAGS} ${CMAKE_C_FLAGS}")
     set(CMAKE_CXX_FLAGS "$CACHE{CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS}")
+    # borealis's deko3d renderer includes glm from devkitPro's portlibs: a
+    # glm installed for the host does not reach the Switch compiler.
+    if(NOT EXISTS "${DEVKITPRO}/portlibs/switch/include/glm/vec2.hpp")
+        message(FATAL_ERROR "glm not found under ${DEVKITPRO}/portlibs/switch: "
+            "install the devkitPro package switch-glm")
+    endif()
 endif()
 
 set(CMAKE_C_STANDARD 11)

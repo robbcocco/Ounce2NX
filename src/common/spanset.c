@@ -21,6 +21,7 @@ static void put(O2nSpan *d, const O2nSpan *v)
     ST(&d->lo, v->lo);
     ST(&d->hi, v->hi);
     ST(&d->tag, v->tag);
+    ST(&d->aux, v->aux);
 }
 
 /* The first span whose lo is above a, from 0 to n. */
@@ -38,7 +39,7 @@ static uint32_t upper(const O2nSpan *e, uint32_t n, uint64_t a)
     return lo;
 }
 
-bool o2n_spanset_add(O2nSpanSet *s, uint64_t lo, uint64_t hi, uint32_t tag)
+bool o2n_spanset_add(O2nSpanSet *s, uint64_t lo, uint64_t hi, uint32_t tag, uint32_t aux)
 {
     if (hi <= lo) {
         return true;
@@ -50,7 +51,7 @@ bool o2n_spanset_add(O2nSpanSet *s, uint64_t lo, uint64_t hi, uint32_t tag)
         __atomic_store_n(&s->lost, 1, __ATOMIC_RELEASE);
         return false;
     }
-    O2nSpan v = {lo, hi, tag, 0};
+    O2nSpan v = {lo, hi, tag, aux};
     w_begin(s);
     for (uint32_t i = n; i > at; i--) {
         put(&s->e[i], &s->e[i - 1]);
@@ -85,7 +86,7 @@ uint32_t o2n_spanset_drop(O2nSpanSet *s, uint32_t tag)
     return n - out;
 }
 
-int o2n_spanset_find(const O2nSpanSet *s, uint64_t a, uint32_t *tag)
+int o2n_spanset_find_span(const O2nSpanSet *s, uint64_t a, O2nSpan *out)
 {
     for (int t = 0; t < 8; t++) {
         uint32_t q = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
@@ -101,12 +102,28 @@ int o2n_spanset_find(const O2nSpanSet *s, uint64_t a, uint32_t *tag)
         }
         uint32_t i = upper(s->e, n, a);
         bool in = i > 0 && a < LD(&s->e[i - 1].hi);
-        uint32_t tg = in ? LD(&s->e[i - 1].tag) : 0;
+        O2nSpan v = {0, 0, 0, 0};
+        if (in) {
+            v.lo = LD(&s->e[i - 1].lo);
+            v.hi = LD(&s->e[i - 1].hi);
+            v.tag = LD(&s->e[i - 1].tag);
+            v.aux = LD(&s->e[i - 1].aux);
+        }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (LD(&s->seq) == q) {
-            *tag = tg;
+            *out = v;
             return in ? 1 : 0;
         }
     }
     return -1;
+}
+
+int o2n_spanset_find(const O2nSpanSet *s, uint64_t a, uint32_t *tag)
+{
+    O2nSpan v;
+    int r = o2n_spanset_find_span(s, a, &v);
+    if (r >= 0) {
+        *tag = v.tag;
+    }
+    return r;
 }

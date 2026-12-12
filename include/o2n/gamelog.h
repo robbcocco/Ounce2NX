@@ -38,6 +38,7 @@
  * hit also lists the RomFS reads near a dump larger than 0x40 bytes.
  */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "o2n/config.h"
@@ -61,6 +62,14 @@ void o2n_game_log_set_peeks(const O2nPeek *p, uint32_t n);
 /* Probe hits logged, per probe. */
 #define O2N_PROBE_SHOWN 4u
 
+/* For the frame pacing report: each probe slot's hits so far, all of them,
+   not only the logged ones (where its probe_if test held, if it has one).
+   Copies up to max counts and returns how many slots there are. The slots of
+   present_gate, scene_gpu_time and frame_steps count none. Any thread. */
+uint32_t o2n_probe_hits(uint32_t *out, uint32_t max);
+/* Probe slot i's note, or its place when it has none. */
+void o2n_probe_name(uint32_t i, char *out, size_t size);
+
 /* The probe veneers' target (hook_asm.s): saves x0..x30, sp and the flags,
    calls o2n_probe_frame(w17, regs) with regs[31] the game's sp, restores
    them. */
@@ -76,6 +85,11 @@ void o2n_probe_set_gate(uint32_t slot, uint32_t reg);
    the register its instruction reads. Its hits go to o2n_nvn_scene_gpu_time
    (o2n/gfx.h), which may set that register; they are not logged. */
 void o2n_probe_set_load(uint32_t slot, uint32_t reg);
+/* Boot: the veneer of game.ini's frame_steps (O2N_PROBE_SLOTS: none) and the
+   register its instruction's frame reads. Its hits go to
+   o2n_nvn_frame_steps (o2n/gfx.h), which sets that register; they are not
+   logged. */
+void o2n_probe_set_steps(uint32_t slot, uint32_t reg);
 
 /* Messages the game printed so far, logged or not. */
 uint32_t o2n_game_log_count(void);

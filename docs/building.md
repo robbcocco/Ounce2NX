@@ -120,6 +120,7 @@ source comes from.
 |---|---|
 | `Please set DEVKITPRO` | `source scripts/env.sh` |
 | deko3d or uam not found | install the devkitPro packages `deko3d` and `uam` |
+| `glm/vec2.hpp: No such file or directory` | install the devkitPro package `switch-glm` (a glm installed for the host does not reach the Switch compiler) |
 | `make game` says keys are missing | set `O2N_KEYS` to your keyset |
 | `hacbrewpack not found` | run `scripts/build-hacbrewpack.sh` |
 | The install stays at "checking" | the console lacks signature patches |

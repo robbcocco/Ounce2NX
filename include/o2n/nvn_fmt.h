@@ -62,3 +62,6 @@ bool o2n_nvn_device_info(uint32_t item, int32_t *out);
 #define O2N_NVN_API_MAJOR 231
 #define O2N_NVN_API_MINOR_DEFAULT 30
 void o2n_nvn_set_api_minor(int32_t minor);
+/* game.ini nvn_command_min: the answer for COMMAND_BUFFER_MIN_COMMAND_SIZE
+   (item 0x15), 512 until set. */
+void o2n_nvn_set_command_min(uint32_t bytes);

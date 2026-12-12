@@ -25,7 +25,10 @@
  *
  * A module the game loads at run time with nn::ro is "nro<n>" (o2n/nro.h):
  * its patches are checked and applied when it loads, its branch words
- * encoded then. A boot module's patch cannot branch into such a module.
+ * encoded then. A call (bl:) from it beyond a branch's reach (ldr:ro may
+ * place it gigabytes from the cave) goes through a veneer in its patch area
+ * (ldr x16, br x16), only where the patch replaces a call. A boot module's
+ * patch cannot branch into such a module.
  */
 
 #include <stdbool.h>

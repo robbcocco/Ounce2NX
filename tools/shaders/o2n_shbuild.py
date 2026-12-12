@@ -31,7 +31,8 @@ options:
                   build without --images keeps every format seen before
   --pack OUT      write the pack (tools/host/o2n_shpack.py) when done;
                   OUT names its first part (e.g. <folder>/shaders.pack, or
-                  shaders.fix.pack for a fix pack of the --keys shaders)
+                  shaders.fix.pack for a fix pack of the --keys shaders),
+                  and shaders.gsfold beside it (tools/shaders/o2n_gsfold.py)
   --part-mib N    pack part size (o2n_shpack.py's default otherwise)
   --fix-pack      with --pack naming a pack that is there already, write
                   only the shaders that differ from it, to shaders.fix.pack
@@ -64,7 +65,10 @@ options:
                   part of the translator's stamp below
 
 A work dir remembers which uam and translator built it (tools.json, by
-their files' hashes and the --host file's): after a rebuild of the translator every shader is
+their files' hashes and the --host file's, and uam_ids: the source id of
+every uam binary its results come from, as far as a build could name it, so
+the work dir carries them to another computer or a fresh checkout whose uam
+has no history of them): after a rebuild of the translator every shader is
 translated again. Such a pass lists the shaders it finished in xlate_done.txt,
 so a build stopped during it goes on where it was. Each compile's record (comp/<key>.json) names the uam that
 made it, by its binary's hash and its source id (o2n-uam --o2n-id). A newer
@@ -130,6 +134,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SHPACK = os.path.join(ROOT, "tools", "host", "o2n_shpack.py")
+GSFOLD = os.path.join(ROOT, "tools", "shaders", "o2n_gsfold.py")
 UAM_CHANGES = os.path.join(ROOT, "tools", "shaders", "uam", "changes.json")
 UAM_STAGE = {"vs": "vert", "ps": "frag", "cs": "comp", "gs": "geom", "hs": "tess_ctrl",
              "ds": "tess_eval"}
@@ -225,6 +230,49 @@ def tool_hashes(opts):
             "xlate": file_hash(dlls + ([opts.host] if opts.host else []))}
 
 
+HEX16 = re.compile(r"[0-9a-f]{16}")
+
+
+def known_uams(tools, before):
+    """Adds uam_ids to tools: {uam binary hash: source id} of every uam the
+    work dir's results may come from, as far as known. That is what its
+    tools.json named before (its uam_ids and the uam that built it) and this
+    build's uam; a build adds the older binaries it names on the way
+    (UamChanges.learned, save_learned). Kept results are never rewritten, so
+    an entry is never dropped: the work dir carries the names of its uams to
+    another computer or a fresh checkout, whose uam has no history of them."""
+    ids = {}
+    if isinstance(before, dict):
+        old = before.get("uam_ids")
+        if isinstance(old, dict):
+            ids.update({str(b): str(i) for b, i in old.items()
+                        if HEX16.fullmatch(str(b)) and HEX16.fullmatch(str(i))})
+        if HEX16.fullmatch(str(before.get("uam") or "")) and \
+                HEX16.fullmatch(str(before.get("uam_id") or "")):
+            ids[str(before["uam"])] = str(before["uam_id"])
+    if tools.get("uam_id"):
+        ids[tools["uam"]] = tools["uam_id"]
+    tools["uam_ids"] = ids
+    return tools
+
+
+def write_tools(work, tools):
+    path = os.path.join(work, "tools.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(tools, f)
+    os.replace(path + ".tmp", path)
+
+
+def save_learned(opts, learned):
+    """Adds the binaries a compile pass named (UamChanges.learned) to the
+    work dir's tools.json."""
+    ids = opts.tools.setdefault("uam_ids", {})
+    new = {b: i for b, i in learned.items() if ids.get(b) != i}
+    if new:
+        ids.update(new)
+        write_tools(opts.work, opts.tools)
+
+
 UAM_RECORD = "shaders.uam.json"  # tools/host/o2n_shpack.py RECORD_NAME
 
 
@@ -282,9 +330,15 @@ class UamChanges:
     Results are never rewritten, so a later uam judges them from the version
     that really made them."""
 
-    def __init__(self, uam, new_id, path=None):
+    def __init__(self, uam, new_id, path=None, known=None):
+        """known: {binary hash: source id} the work dir's tools.json names
+        (uam_ids), after changes.json's and this computer's history."""
         self.new_id = new_id
         self.order, self.rules, self.binaries = {}, [], {}
+        # Binaries without a source id in their results that this build
+        # named (id_of found them): they go into tools.json's uam_ids, so
+        # the work dir names them wherever it is built next.
+        self.learned = {}
         try:
             with open(path or UAM_CHANGES) as f:
                 doc = json.load(f)
@@ -303,6 +357,8 @@ class UamChanges:
                         self.binaries.setdefault(w[0], w[1])
         except OSError:
             pass
+        for b, i in (known or {}).items():
+            self.binaries.setdefault(b, i)
 
     @staticmethod
     def rule(tests):
@@ -338,7 +394,10 @@ class UamChanges:
         'precise' are compiled again: the new uam may do better."""
         if memo.get("rc") != 0 or memo.get("note"):
             return False
-        steps = self.steps(self.id_of(memo.get("uam"), memo.get("uam_id")))
+        old_id = self.id_of(memo.get("uam"), memo.get("uam_id"))
+        if old_id and not memo.get("uam_id") and memo.get("uam"):
+            self.learned[str(memo["uam"])] = old_id
+        steps = self.steps(old_id)
         if steps is None:
             return False
         text = None
@@ -773,8 +832,7 @@ def translation_plan(work, jobs, xlate, stamped, fails, todo):
 def finish_translation(work, tools):
     """Every job translated: tools.json names the tools, the unfinished
     pass is over."""
-    with open(os.path.join(work, "tools.json"), "w") as f:
-        json.dump(tools, f)
+    write_tools(work, tools)
     with contextlib.suppress(OSError):
         os.unlink(os.path.join(work, DONE_NAME))
 
@@ -1224,7 +1282,7 @@ class Compiler:
         self.opts = opts
         self.uam_hash = opts.tools["uam"]
         self.uam_id = opts.tools.get("uam_id", "")
-        self.changes = UamChanges(opts.uam, self.uam_id)
+        self.changes = UamChanges(opts.uam, self.uam_id, known=opts.tools.get("uam_ids"))
         self.kept = 0  # results of an earlier uam its changes do not reach
         self.kept_lock = threading.Lock()
         self.env = dict(os.environ)
@@ -1460,6 +1518,7 @@ def compile_all(opts, comp, todo, *, resume_retry=None):
                 shown = now
                 print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(queue)), flush=True)
     c.manifest.save()
+    save_learned(opts, c.changes.learned)
     if c.kept:
         print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "
               "reach them (tools/shaders/uam/changes.json)" % (lab, c.kept, len(queue)),
@@ -1591,6 +1650,7 @@ def second_version(opts, jobs, comp, fails, redo):
         bjobs.append(c)
     stamp = os.path.join(bo.work, "tools.json")
     before = read_json(stamp)
+    known_uams(bo.tools, before)
     bfails = load_fails(bo)
     gd = os.path.join(bo.work, "glsl")
     stamped = before.get("xlate") if isinstance(before, dict) else None
@@ -1702,6 +1762,7 @@ def main():
     before = read_json(stamp)
     if not isinstance(before, dict):  # none, or one that cannot be read: built again
         before = {}
+    known_uams(opts.tools, before)
     fails = load_fails(opts)
     gd = os.path.join(opts.work, "glsl")
     new_xlate = before.get("xlate") != opts.tools["xlate"]
@@ -1715,7 +1776,7 @@ def main():
         print("o2n_shbuild: the translator changed since this work dir was built: every "
               "shader is translated again", flush=True)
     if before and before.get("uam") != opts.tools["uam"]:
-        ch = UamChanges(opts.uam, opts.tools["uam_id"])
+        ch = UamChanges(opts.uam, opts.tools["uam_id"], known=opts.tools["uam_ids"])
         if ch.steps(ch.id_of(before.get("uam"), before.get("uam_id"))) is None:
             print("o2n_shbuild: uam changed since this work dir was built: every source is "
                   "compiled again", flush=True)
@@ -1843,6 +1904,14 @@ def main():
         if r:
             die("o2n_shpack.py failed (%d)" % r)
         write_uam_record(opts.pack, opts.tools)
+        # The pass-through geometry shaders the replay can fold into plain
+        # draws, beside the pack (entries for shaders not in this work dir
+        # stay).
+        r = subprocess.call([sys.executable, "-I", GSFOLD, "--update",
+                             os.path.join(os.path.dirname(os.path.abspath(opts.pack)), "shaders.gsfold"),
+                             gd])
+        if r:
+            die("o2n_gsfold.py failed (%d)" % r)
     # Everything written to the disk now: a machine that stops soon after
     # (WSL shutting down when its last program ends) would otherwise lose
     # the newest files and leave them empty.

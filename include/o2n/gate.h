@@ -116,8 +116,20 @@ typedef struct {
     uint64_t svc_calls;
     uint64_t svc_by_num[0x100];
     uint64_t threads_created;
+    /* The lock spin (game.ini lock_spin, o2n/lockspin.h): the lock waits it
+       checked, those that found the lock freed (no kernel wait), those that
+       found another owner (the kernel handed the lock to a thread that
+       waited there, or a thread took it in between: the SDK's loop checks
+       again), and the clock ticks spent checking on all threads together. */
+    uint64_t lock_spins, lock_spin_freed, lock_spin_moved, lock_spin_ticks;
 } O2nGateStats;
 extern O2nGateStats g_o2n_gate_stats;
+
+/* game.ini lock_spin (O2N_LOCK_SPIN_*), set at boot; the gate checks game
+   locks while g_o2n_lock_spin_on is set (alternate flips it with each frame
+   pacing summary, in nvn_dk.c). */
+extern uint32_t g_o2n_lock_spin_mode;
+extern bool g_o2n_lock_spin_on;
 
 void o2n_gate_reset(void);
 
@@ -221,6 +233,12 @@ void o2n_gate_describe(uint64_t addr, char *out, unsigned outsz);
 
 /* asm (gate_asm.s) */
 void o2n_svc_trampoline(void);
+/* The trampoline's return address from o2n_gate_dispatch, and the svc
+   table of o2n_svc_invoke (0x80 entries of 8 bytes, entry n issues svc n):
+   for the stall report's freeze profile. */
+extern const uint32_t o2n_svc_trampoline_ret[];
+extern const uint32_t o2n_svc_table[];
+#define O2N_SVC_TABLE_BYTES (0x80u * 8u)
 /* game_fp: the game's x29 at the SVC (the entry stub does not touch it). */
 void o2n_gate_dispatch(O2nGateFrame *f, uint64_t game_fp);
 /* Issues `svc #num` with x0..x7 from regs and stores x0..x7 back.

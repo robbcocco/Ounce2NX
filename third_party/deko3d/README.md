@@ -1,4 +1,4 @@
-# deko3d command buffer and zcull size (two fixes)
+# deko3d command buffer, zcull size, render condition and raw 3D methods
 
 `source/dk_cmdbuf.cpp` and `source/maxwell/gpu_3d_zcull.cpp` of deko3d 0.5.0
 (upstream tag `v0.5.0`, commit `5cc144d`) and the private headers they
@@ -77,3 +77,26 @@ package, which is the same file). For a newer deko3d, check that its
 `diff -u a/source/dk_cmdbuf.cpp b/source/dk_cmdbuf.cpp`, and update the
 installed package to the same version: the copied file and the library must
 come from one release.
+
+## The render condition
+
+deko3d has no conditional rendering. `o2nCmdBufSetRenderCondition` writes the
+3D engine's condition address and mode (methods `0x1550..0x1558`, Mesa's
+`NVC0_3D_COND_ADDRESS_HIGH/LOW` and `COND_MODE`): 1 draws always, 3 while the
+64-bit values at the address and 16 bytes after it are equal, 4 while they
+differ. The runtime uses it for NVN's `SetRenderEnableConditional`.
+
+## Raw 3D methods
+
+`o2nCmdBufSetMethod3D` writes one 3D engine method and its value as they
+are. Only the GPU bench (`src/runtime/nvn_bench.c`) uses it, for method
+`0x573` (NVIDIA's `SET_RT_LAYER`, byte address `0x15cc`: with bit 16 set the
+shaders' layer output picks the layer of a layered target, the value
+deko3d writes once for every queue; with bit 16 clear bits 0..15 are the
+layer) and method `0x47c` (`SET_OFFSET_RENDER_TARGET_INDEX`: 1 adds the
+viewport index to the layer; deko3d writes it only from a geometry shader's
+header, and 0 when a bind leaves that stage empty). The writer is in
+`o2n-deko3d-zcull.patch`, as the
+render condition is, because that file is already built into the runtime;
+neither has to do with zcull. `make` applies the patch again and rebuilds
+`o2n_dk_zcull.o` whenever the patch changes.

@@ -197,7 +197,7 @@ uint32_t o2n_nvn_vpool_reserve(uint32_t slot)
     h->vp = vp;
     h->mb = NULL;
     h->gpu = iova;
-    o2n_nvn_gpu_span_add(slot, iova, h->size);
+    o2n_nvn_gpu_span_add(slot, iova, h->size, 0);
     __atomic_store_n(&h->state, 1, __ATOMIC_RELEASE);
     O2N_INFO("NVN: virtual memory pool %u: GPU range 0x%lx..0x%lx (%s); MapVirtual maps pages "
              "into it",

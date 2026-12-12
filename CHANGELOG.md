@@ -3,6 +3,60 @@
 What each release fixes, adds, improves or removes. The release workflow puts
 a version's list into its release notes (`scripts/release-notes.sh`).
 
+## 0.1.4.1
+
+Build your titles again for this version.
+
+### Fixed
+
+- Mario Tennis Fever: in a tower stage the next opponent could stop coming
+  in, and the stage could not go on. The reworked 30 fps limiter caused it.
+
+### Changed
+
+- Mario Tennis Fever: the reworked 30 fps limiter is turned off, so no game
+  mode can get stuck from it.
+- Mario Tennis Fever: **Nearby shadow map** now starts at Off again.
+- Mario Tennis Fever: **Texture detail** now starts at 512 colour.
+
+## 0.1.4
+
+Build your titles again for this version.
+
+### New
+
+- New **Texture detail** setting for Pokopia, Fast Fusion and Mario Tennis
+  Fever: how sharp the game's textures are. Lower settings leave more
+  memory free. Pokopia was stuck with blurry textures before and can now go
+  up to Full. Pokopia starts at 128, the other two at 512.
+- The shader extractor can read games made with Capcom's RE Engine and with
+  Unreal Engine (P4rfa1t).
+- Games that check whether an object is hidden behind others can now skip
+  drawing it. Before, everything was drawn, which cost graphics time.
+- Mario Tennis Fever keeps full game speed at any frame rate. At 30 fps it
+  no longer draws an extra hidden frame each time, which cost a lot.
+- Mario Tennis Fever: shadows are drawn much faster.
+- Mario Tennis Fever: lower input lag. Each frame starts just in time
+  instead of early, and fewer finished pictures wait in line for the
+  screen, so your button presses show up sooner.
+
+### Fixed
+
+- Pokopia: blocky clouds in the sky and blocky cloud shadows on the ground.
+- Desktop app: some typed paths to the keys or game folders were not found,
+  such as paths in quotes, paths starting with ~, or Windows paths in WSL2.
+- Shader packs: some shaders could not be translated and were missing from
+  the pack (P4rfa1t).
+- Shader packs: shaders stored as separate files in a game's data were not
+  found, so some games' packs missed them.
+- Building from source: the setup check now asks for devkitPro's switch-glm
+  package. Without it the settings app did not build.
+
+### Changed
+
+- Mario Tennis Fever: **Nearby shadow map** now starts at 512 instead of
+  Off.
+
 ## 0.1.3
 
 Build your titles again for this version.

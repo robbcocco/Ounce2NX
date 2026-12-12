@@ -23,10 +23,10 @@
    the terminator). */
 #define O2N_ROMFS_HIDE_MAX 16
 #define O2N_GAME_LOG_MAX 4
-#define O2N_PROBE_MAX 4
-/* Probe veneers: the probes, the present gate (present_gate) and the scene
-   GPU time (scene_gpu_time). */
-#define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 2)
+#define O2N_PROBE_MAX 8
+/* Probe veneers: the probes, the present gate (present_gate), the scene
+   GPU time (scene_gpu_time) and the frame steps (frame_steps). */
+#define O2N_PROBE_SLOTS (O2N_PROBE_MAX + 3)
 /* Option sets (game.ini "option" lines): how many, and the longest name and
    label (bytes with the terminator). */
 #define O2N_OPTION_MAX 48
@@ -71,8 +71,8 @@
    (full) or one of these. Larger textures with a mip chain are drawn from
    their first level that fits, and the memory of the levels above it is
    given back (nvn.c tex_cut). */
-#define O2N_TEXTURE_SIZE_COUNT 3u
-extern const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT]; /* 2048, 1024, 512 */
+#define O2N_TEXTURE_SIZE_COUNT 5u
+extern const uint32_t o2n_texture_sizes[O2N_TEXTURE_SIZE_COUNT]; /* 2048, 1024, 512, 256, 128 */
 /* The recording buffer an application hands am (libnx, switchbrew: 0x6000000). */
 #define O2N_VIDEO_CAPTURE_BYTES 0x6000000ull
 
@@ -297,8 +297,18 @@ typedef struct {
 
 enum { O2N_BARRIER_L2_OFF = 0, O2N_BARRIER_L2_ON = 1, O2N_BARRIER_L2_ALTERNATE = 2 };
 enum { O2N_BIND_CACHE_OFF = 0, O2N_BIND_CACHE_ON = 1, O2N_BIND_CACHE_ALTERNATE = 2 };
+enum { O2N_GS_FOLD_OFF = 0, O2N_GS_FOLD_ON = 1, O2N_GS_FOLD_ALTERNATE = 2 };
+enum { O2N_LOCK_SPIN_OFF = 0, O2N_LOCK_SPIN_ON = 1, O2N_LOCK_SPIN_ALTERNATE = 2 };
+enum {
+    O2N_NVN_ASK_DRIVER = 0,
+    O2N_NVN_ASK_REMEMBER = 1,
+    O2N_NVN_ASK_SPILL = 2,
+    O2N_NVN_ASK_ALTERNATE = 3
+};
 enum { O2N_TILED_CACHE_OFF = 0, O2N_TILED_CACHE_ON = 1, O2N_TILED_CACHE_ALTERNATE = 2 };
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
+enum { O2N_SYNC_AHEAD_OFF = 0, O2N_SYNC_AHEAD_ON = 1, O2N_SYNC_AHEAD_ALTERNATE = 2 };
+enum { O2N_RENDER_COND_ON = 0, O2N_RENDER_COND_OFF = 1, O2N_RENDER_COND_ALTERNATE = 2 };
 enum { O2N_CACHED_POOLS_UNCACHED = 0, O2N_CACHED_POOLS_CACHED = 1 };
 enum { O2N_DITHER_KEEP = 0, O2N_DITHER_FLAT = 1 };
 enum { O2N_TS_NS = 0, O2N_TS_RAW = 1 };
@@ -440,6 +450,58 @@ typedef struct {
        sets bind_cache_bad_line; the boot refuses. */
     uint32_t bind_cache;
     uint32_t bind_cache_bad_line;
+    /* gpu_gs_fold = off | on | alternate: whether a draw through a
+       pass-through geometry shader whose viewport mask and layer come only
+       from uniform buffers is sent once for each viewport it goes to, with
+       no geometry stage (O2N_GS_FOLD_*, o2n/gsfold.h; the shaders listed in
+       the pack's shaders.gsfold). On by default. alternate switches with
+       every frame pacing summary, like gpu_barrier_l2. An invalid line sets
+       gs_fold_bad_line; the boot refuses. */
+    uint32_t gs_fold;
+    uint32_t gs_fold_bad_line;
+    /* lock_spin = off | on | alternate: whether the call gate, before the
+       kernel's wait for a game lock (svcArbitrateLock), checks the lock word
+       for a few microseconds in case its owner frees it (O2N_LOCK_SPIN_*,
+       o2n/lockspin.h). Off by default. alternate switches with every frame
+       pacing summary, after the gpu_ switches. An invalid line sets
+       lock_spin_bad_line; the boot refuses. */
+    uint32_t lock_spin;
+    uint32_t lock_spin_bad_line;
+    /* nvn_command_ask = driver | remember | spill | alternate: what the
+       recorder asks a game's command memory callback for (O2N_NVN_ASK_*,
+       o2n/nvn_cmd.h). driver (the default): what the Switch 2 driver asks.
+       remember: the first ask after the game sets up a command buffer again
+       is for what its last round wrote. spill: a command buffer the game
+       finalized and set up again goes on in the runtime's own memory
+       instead of asking. alternate: spill and driver in turns, switching
+       with every frame pacing summary. An invalid line sets
+       nvn_command_ask_bad_line; the boot refuses. */
+    uint32_t nvn_command_ask;
+    uint32_t nvn_command_ask_bad_line;
+    /* nvn_command_min = 512 | 1024 | 2048 | 4096 | 8192 | 16384: the
+       device's least command memory (COMMAND_BUFFER_MIN_COMMAND_SIZE) and
+       the least the recorder asks a game's command memory callback for, in
+       bytes (0 when not set: 512, the Switch 2 driver's). A game that sets
+       its command buffers up from that size gets larger first blocks and
+       calls its callback less. An invalid line sets
+       nvn_command_min_bad_line; the boot refuses. */
+    uint32_t nvn_command_min;
+    uint32_t nvn_command_min_bad_line;
+    /* present_pacing = off | on: whether the game thread that presents
+       sleeps after each present, so that its next frame begins later and
+       its picture reaches the display with less wait (nvn.c present_pace).
+       Off by default. An invalid line sets present_pacing_bad_line; the
+       boot refuses. */
+    bool present_pacing;
+    uint32_t present_pacing_bad_line;
+    /* gpu_swapchain_images = game | 2 | 3 | 4 (0 game, the default: as many
+       screen images as the game's window has textures, 2 or 3; else that
+       many): with fewer, a finished picture waits less in line before it is
+       shown, and a late frame shows the last picture once more sooner; with
+       more, the present waits less often for the display to give an image
+       back. A bad value sets swapchain_images_bad_line; the boot refuses. */
+    uint32_t swapchain_images;
+    uint32_t swapchain_images_bad_line;
     /* gpu_clear_skip = on | off | alternate: whether a clear that repeats
        the last one exactly (same targets, values and masks, a scissor
        inside the earlier one, nothing that writes memory in between, one
@@ -457,6 +519,28 @@ typedef struct {
        async_submit_bad_line; the boot refuses. */
     uint32_t async_submit_off;
     uint32_t async_submit_bad_line;
+    /* gpu_sync_ahead = off | on | alternate: whether a sync wait the present
+       gate's thread makes in a frame that is not shown, for a fence a shown
+       frame queued, is answered once the service thread has run that
+       fence, before the GPU has passed it (O2N_SYNC_AHEAD_*): the game
+       prepares the frame that is not shown while the GPU still draws the
+       shown one. Only for a game whose frames that are not shown write
+       nothing the GPU still reads (docs/architecture.md, "Sync waits
+       answered ahead"). Off by default. alternate switches with every
+       frame pacing summary, like gpu_barrier_l2. An invalid line sets
+       sync_ahead_bad_line; the boot refuses. */
+    uint32_t sync_ahead;
+    uint32_t sync_ahead_bad_line;
+    /* gpu_render_condition = on | off | alternate: whether the game's
+       conditional rendering (nvnCommandBufferSetRenderEnableConditional:
+       its occlusion tests) reaches the GPU (O2N_RENDER_COND_*). On by
+       default. Off draws everything, as when the call was not supported:
+       to tell whether a picture fault comes from the condition.
+       alternate switches with every frame pacing summary, like
+       gpu_barrier_l2. An invalid line sets render_cond_bad_line; the boot
+       refuses. */
+    uint32_t render_cond;
+    uint32_t render_cond_bad_line;
     /* gpu_tiled_cache = off | on | alternate: whether the game's
        nvnCommandBufferSetTiledCacheAction calls reach the GPU's tiled cache
        (binning) (O2N_TILED_CACHE_*). off drops them, as deko3d never turns
@@ -551,6 +635,19 @@ typedef struct {
     uint64_t present_gate_keep[O2N_PGATE_KEEP_MAX];
     uint32_t present_gate_keep_n;
     uint32_t present_gate_keep_bad_line;
+    /* frame_steps = <module>+0x<offset> 0x<word there> x<n> [max<k>] [note]:
+       an instruction that runs once at the start of each frame in which the
+       profile's code runs the game's step several times (o2n/pgate.h). Just
+       before it runs, the runtime sets x<n> (x0..x15) to the steps of this
+       frame, or to 0 for a frame the present gate began as not shown. With
+       bits 32 and up of x<n> set, the profile's code asks something else
+       there (O2N_STEPS_ASK_NOW, O2N_STEPS_ASK_ONE).
+       max<k>: the most steps, 1 to O2N_PGATE_KMAX; 0 when not given. An
+       invalid or second line sets frame_steps_bad_line; the boot refuses. */
+    O2nPatch frame_steps;
+    uint8_t frame_steps_reg, frame_steps_kmax;
+    bool has_frame_steps;
+    uint32_t frame_steps_bad_line;
     /* scene_gpu_time = <module>+0x<offset> 0x<word there> x<n>
        [over <p>/<n> under <p>/<n> hold <p>] [note]: an instruction of the
        game's dynamic-resolution controller that reads a frame's GPU time in

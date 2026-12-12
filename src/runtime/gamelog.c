@@ -25,6 +25,7 @@ static uint32_t g_nprobes, g_probe_hits[O2N_PROBE_SLOTS], g_probe_shown[O2N_PROB
 /* The present gate's veneer (O2N_PROBE_SLOTS: none) and its register. */
 static uint32_t g_gate_slot = O2N_PROBE_SLOTS, g_gate_reg;
 static uint32_t g_load_slot = O2N_PROBE_SLOTS, g_load_reg;
+static uint32_t g_steps_slot = O2N_PROBE_SLOTS, g_steps_reg;
 
 uint32_t o2n_game_log_count(void)
 {
@@ -196,6 +197,38 @@ void o2n_probe_set_load(uint32_t slot, uint32_t reg)
     __atomic_store_n(&g_load_slot, slot, __ATOMIC_RELEASE);
 }
 
+void o2n_probe_set_steps(uint32_t slot, uint32_t reg)
+{
+    g_steps_reg = reg <= 15 ? reg : 0;
+    __atomic_store_n(&g_steps_slot, slot, __ATOMIC_RELEASE);
+}
+
+uint32_t o2n_probe_hits(uint32_t *out, uint32_t max)
+{
+    uint32_t n = __atomic_load_n(&g_nprobes, __ATOMIC_ACQUIRE);
+    if (n > max) {
+        n = max;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        out[i] = __atomic_load_n(&g_probe_shown[i], __ATOMIC_RELAXED);
+    }
+    return n;
+}
+
+void o2n_probe_name(uint32_t i, char *out, size_t size)
+{
+    if (i >= O2N_PROBE_SLOTS) {
+        o2n_snprintf(out, size, "probe %u", i);
+        return;
+    }
+    const O2nPatch *p = &g_probe[i];
+    if (p->note[0]) {
+        o2n_snprintf(out, size, "%s", p->note);
+    } else {
+        o2n_snprintf(out, size, "%s+0x%x", p->module, p->offset);
+    }
+}
+
 void o2n_probe_frame(uint32_t index, uint64_t *regs)
 {
     if (index >= __atomic_load_n(&g_nprobes, __ATOMIC_ACQUIRE)) {
@@ -209,6 +242,10 @@ void o2n_probe_frame(uint32_t index, uint64_t *regs)
     }
     if (index == __atomic_load_n(&g_load_slot, __ATOMIC_ACQUIRE)) {
         o2n_nvn_scene_gpu_time(&regs[g_load_reg]);
+        return;
+    }
+    if (index == __atomic_load_n(&g_steps_slot, __ATOMIC_ACQUIRE)) {
+        o2n_nvn_frame_steps(&regs[g_steps_reg]);
         return;
     }
     uint32_t hit = __atomic_add_fetch(&g_probe_hits[index], 1, __ATOMIC_RELAXED);

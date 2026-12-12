@@ -15,7 +15,7 @@ It needs a graphics driver with OpenGL, glibc 2.35 or newer (Ubuntu 22.04
 and later) and FUSE. Without FUSE, start it with
 `--appimage-extract-and-run`. Optional: `ffmpeg` (movies), `gio` with
 gvfs-mtp (USB copies), and zenity or kdialog for file dialogs (without one,
-paths are typed).
+paths are typed; in WSL2 a Windows path works too).
 
 On Windows it runs in WSL2 with Ubuntu. See the
 [README](../README.md#windows-wsl2) for the packages and memory settings.
@@ -39,7 +39,8 @@ To run a build from source instead: `make gui`, then
 ## The pages
 
 - **Setup**: what this PC has, and what is missing with how to get it. Choose
-  your keyset here. **Where files go** sets the output folder (titles and
+  your keyset here. Without a choice, the app looks for
+  `~/.switch/prod.keys`. **Where files go** sets the output folder (titles and
   packs) and the work folder (where shader packs are built).
 - **Games**: the game profiles. **New game…** adds a game without a profile
   from a dump folder or a `.nup` file. A game's page shows its steps:

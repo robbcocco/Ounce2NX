@@ -321,8 +321,84 @@ static uint64_t ro_text(void *ctx, const char *module, uint32_t *size)
 static O2nPatch g_ro_use[O2N_PATCH_USE_MAX];
 static bool g_ro_applied[O2N_PATCH_USE_MAX];
 
+/* Words a far call's veneer takes in the patch area: an alignment nop at
+   most, ldr x16, br x16, then the target's address (two words). */
+#define FAR_VENEER_WORDS 5u
+
+/* The profile's calls (bl:) out of module `name` into other code: each may
+   need a veneer when that code lies out of a branch's reach. */
+static uint32_t count_far_calls(const O2nRo *ro, const char *name)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < ro->patch_count; i++) {
+        const O2nPatch *p = &ro->patches[i];
+        n += o2n_strcmp(p->module, name) == 0 && p->branch == O2N_PATCH_BL &&
+             o2n_strcmp(p->target, name) != 0;
+    }
+    return n;
+}
+
+/* A call (bl:) whose target is out of reach (the cave or a boot module, when
+   ldr:ro placed the module gigabytes away) goes through a veneer in the
+   module's patch area, which every word of its text reaches: ldr x16 with
+   the target's address, br x16. x30 still holds the return address, so the
+   code called returns with ret. Only where the patch replaces a call: x16
+   (IP0 in AAPCS64, which linker veneers use the same way) is free across a
+   call, not at any other instruction. A plain branch (b:) gets none: it
+   stays an error. Such a patch becomes a plain word. */
+static int far_calls(O2nPatch *use, uint32_t n, const RoText *rt, O2nRewriteTarget *t,
+                     char *err, size_t errsz)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        O2nPatch *p = &use[i];
+        if (p->branch != O2N_PATCH_BL || o2n_strcmp(p->target, rt->name) == 0) {
+            continue;
+        }
+        uint32_t tsize = 0;
+        uint64_t tgt = ro_text((void *)rt, p->target, &tsize);
+        if (!tgt || p->target_offset >= tsize || p->offset >= rt->text) {
+            continue; /* o2n_patch_branches says what is wrong */
+        }
+        uint64_t site = rt->base + p->offset, dest = tgt + p->target_offset;
+        uint32_t w;
+        if (o2n_patch_branch(site, dest, true, &w)) {
+            continue; /* in reach: encoded as it is */
+        }
+        if ((p->old_word & 0xfc000000u) != 0x94000000u) {
+            o2n_snprintf(err, errsz, "patch %s+0x%x: bl:%s+0x%x is out of reach, and a veneer "
+                         "needs a call there (x16 free)", p->module, p->offset, p->target,
+                         p->target_offset);
+            return -1;
+        }
+        /* The address word 8-aligned for the ldr. */
+        uint32_t at = t->patch_used + ((t->patch_used + 2) & 1);
+        if (at + 4 > t->patch_cap) {
+            o2n_snprintf(err, errsz, "patch %s+0x%x: no room for a veneer to %s+0x%x", p->module,
+                         p->offset, p->target, p->target_offset);
+            return -1;
+        }
+        uint64_t vaddr = t->patch_addr + (uint64_t)at * 4;
+        if (!o2n_patch_branch(site, vaddr, true, &w)) {
+            o2n_snprintf(err, errsz, "patch %s+0x%x: its veneer is out of reach", p->module,
+                         p->offset);
+            return -1;
+        }
+        if (at != t->patch_used) {
+            t->patch[t->patch_used] = 0xd503201fu; /* nop */
+        }
+        t->patch[at] = 0x58000050u;     /* ldr x16, #8 */
+        t->patch[at + 1] = 0xd61f0200u; /* br x16 */
+        t->patch[at + 2] = (uint32_t)dest;
+        t->patch[at + 3] = (uint32_t)(dest >> 32);
+        t->patch_used = at + 4;
+        p->branch = O2N_PATCH_WORD;
+        p->new_word = w;
+    }
+    return 0;
+}
+
 static int apply_patches(const O2nRo *ro, const char *name, uint8_t *img, const O2nNro *nro,
-                         uint64_t base, char *err, size_t errsz)
+                         uint64_t base, O2nRewriteTarget *t, char *err, size_t errsz)
 {
     uint32_t n = 0;
     for (uint32_t i = 0; i < ro->patch_count; i++) {
@@ -339,7 +415,8 @@ static int apply_patches(const O2nRo *ro, const char *name, uint8_t *img, const 
     }
     const uint64_t text = nro->hdr.seg[0].size;
     RoText rt = {ro, name, base, (uint32_t)text};
-    if (o2n_patch_branches(g_ro_use, n, ro_text, &rt, err, errsz) < 0) {
+    if (far_calls(g_ro_use, n, &rt, t, err, errsz) < 0 ||
+        o2n_patch_branches(g_ro_use, n, ro_text, &rt, err, errsz) < 0) {
         return -1;
     }
     o2n_memset(g_ro_applied, 0, sizeof(g_ro_applied));
@@ -451,7 +528,8 @@ uint32_t o2n_ro_map(O2nRo *ro, const O2nRoOps *ops, uint64_t nro_addr, uint64_t 
     uint32_t nlog = count_named(ro->game_log, ro->game_log_count, name);
     uint32_t nprobe = count_named(ro->probe, ro->probe_count, name);
     uint64_t words = info->st.patch_words + o2n_hook_reserve_words(nhooks) +
-                     o2n_hook_reserve_words(nlog) + o2n_probe_reserve_words(nprobe);
+                     o2n_hook_reserve_words(nlog) + o2n_probe_reserve_words(nprobe) +
+                     (uint64_t)count_far_calls(ro, name) * FAR_VENEER_WORDS;
     uint64_t patch_size = O2N_ALIGN_UP(words * 4 + 16, O2N_RO_PAGE);
     if (patch_size + text > O2N_RO_BRANCH_REACH) {
         fail(err, errsz, "text of 0x%llx bytes and a patch area of 0x%llx bytes are beyond a "
@@ -508,7 +586,7 @@ uint32_t o2n_ro_map(O2nRo *ro, const O2nRoOps *ops, uint64_t nro_addr, uint64_t 
         rc = O2N_RO_RC_INVALID_NRO;
         goto out_patch;
     }
-    info->patches = apply_patches(ro, name, img, &nro, base, rerr, sizeof(rerr));
+    info->patches = apply_patches(ro, name, img, &nro, base, &t, rerr, sizeof(rerr));
     if (info->patches < 0) {
         ops->lock(ops->ctx, false);
         o2n_snprintf(err, errsz, "%s: %s (the image is rewritten)", name, rerr);

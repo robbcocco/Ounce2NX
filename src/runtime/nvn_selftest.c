@@ -1412,14 +1412,33 @@ out:
     return ok;
 }
 
+/* rawinit_test's flat texture data, as the game would write it: fill
+   everywhere but the chunks at +32 (wa) and +64 (wb) of the 128-byte unit at
+   byte unit. */
+static void flat_fill(uint8_t *f, uint32_t n, uint32_t unit, uint32_t fill, uint32_t wa,
+                      uint32_t wb)
+{
+    for (uint32_t i = 0; i < n; i += 4) {
+        uint32_t w = i < unit + 32 || i >= unit + 96 ? fill : i < unit + 64 ? wa : wb;
+        memcpy(f + i, &w, 4);
+    }
+    armDCacheFlush(f, n);
+}
+
 /* Switch 2 tiled data in a CPU-visible pool (nvn.c raw_init, raw_flush): a
    texture (BC1, 64x64, one level) whose storage holds the data at
    nvnTextureInitialize is converted there; the same data written after init
    and flushed is converted at the flush; both must read the same on the GPU.
+   A texture made again over the data converted at the flush (Pokopia's cloud
+   shadow mask) must leave it as it is (raw_flush notes it by address).
    A texture made again over the first one's storage (after it is finalized)
    must find the data converted and leave it as it is. A texture with two
    levels over that storage (the first still live) must leave the first
-   level as it is and convert only the bytes past it. */
+   level as it is and convert only the bytes past it. A mostly flat texture
+   whose data is written again (in the Switch 2's order) over storage where
+   it was converted must be converted again (the probes in nvn.c RawMark),
+   whether written before the texture is made or after it and flushed (the
+   way Pokopia loads its cloud shadow mask). */
 static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem,
                          const char **step, uint32_t *got)
 {
@@ -1520,6 +1539,16 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
         memcpy(got, m + CUT_POOL + 32, 4);
         goto out;
     }
+    *step = "a texture made again over data converted at a flush";
+    nvnTextureFinalize(&tf);
+    have_tf = false;
+    if (!(have_tf = nvnTextureInitialize(&tf, &tb))) {
+        goto out;
+    }
+    if (memcmp(m, m + CUT_POOL, REMAKE_BYTES)) {
+        memcpy(got, m + CUT_POOL + 32, 4);
+        goto out;
+    }
     *step = "a texture made again over converted data";
     nvnTextureFinalize(&ta);
     have_ta = false;
@@ -1568,6 +1597,61 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
         }
         nvnTextureFinalize(&t2);
         have_t2 = false;
+    }
+    {
+        /* A 256x256 texture over the pool's second half, one colour (both
+           chunks of each 128-byte unit equal: the exchange leaves them) but
+           for one unit that no signature sample reads. Made (converted),
+           finalized, its data written again in the Switch 2's order and made
+           again: converted again (Pokopia's cloud shadow mask). Then made a
+           third time without a write: left as it is. */
+        const uint32_t flat_w = 256, base = CUT_POOL / 2, unit = 1024;
+        const uint32_t fill = 0x6DB6DB6Du, wa = 0x11111111u, wb = 0x22222222u;
+        static const char *const steps[5] = {
+            "a large flat texture converted at nvnTextureInitialize",
+            "its data written again and the texture made again",
+            "the texture made again without a write",
+            "the texture made again before its data is written again",
+            "its data written again after init and flushed"};
+        nvnTextureBuilderSetSize2D(&tb, (int)flat_w, (int)flat_w);
+        size_t fn = nvnTextureBuilderGetStorageSize(&tb);
+        *step = steps[0];
+        if (fn < 16 * 1024 || base + fn > CUT_POOL || (fn & 127)) {
+            *got = (uint32_t)fn;
+            goto out;
+        }
+        uint8_t *f = m + base;
+        for (uint32_t pass = 0; pass < 4; pass++) {
+            *step = steps[pass];
+            if (pass < 2) {
+                flat_fill(f, (uint32_t)fn, unit, fill, wa, wb);
+            }
+            nvnTextureBuilderSetStorage(&tb, &pa, base);
+            if (!(have_t2 = nvnTextureInitialize(&t2, &tb))) {
+                goto out;
+            }
+            uint32_t v;
+            memcpy(&v, f + unit + 32, 4);
+            if (v != wb) {
+                *got = v;
+                goto out;
+            }
+            if (pass == 3) {
+                /* The game's loader: the texture made over the old
+                   (converted) copy, the file's bytes written, a flush. */
+                *step = steps[4];
+                flat_fill(f, (uint32_t)fn, unit, fill, wa, wb);
+                nvnMemoryPoolFlushMappedRange(&pa, base, fn);
+                memcpy(&v, f + unit + 32, 4);
+                if (v != wb) {
+                    *got = v;
+                    goto out;
+                }
+            }
+            nvnTextureFinalize(&t2);
+            have_t2 = false;
+        }
+        nvnTextureBuilderSetSize2D(&tb, REMAKE_W, REMAKE_W);
     }
     *step = "command buffer";
     uint64_t rb = nvnMemoryPoolGetBufferAddress(pool);
@@ -2701,8 +2785,9 @@ static bool run(uint32_t *pixel)
         if (rawinit_test(&dev, &queue, &sync, &pool, mem, &istep, &igot)) {
             O2N_INFO("NVN self-test: Switch 2 tiled data already in a CPU-visible texture at "
                      "init is converted there (it reads as the same data flushed after init; "
-                     "a texture made again over it leaves it as it is, one with more levels "
-                     "converts only its added levels)");
+                     "a texture made again over either leaves it as it is, one with more levels "
+                     "converts only its added levels, and mostly flat data written again "
+                     "is converted again)");
         } else {
             O2N_ERR("NVN self-test: Switch 2 tiled data already in a CPU-visible texture at "
                     "init FAILED at \"%s\" (0x%08x); such textures may show swapped 32-byte "
@@ -2750,6 +2835,15 @@ static bool run(uint32_t *pixel)
         uint32_t brc = o2n_gfx_run(o2n_nvn_service, &bc, CSTEST_RPC_MS);
         if (brc || bc.result) {
             O2N_ERR("NVN self-test: GPU bench: 0x%x / 0x%x", brc, bc.result);
+        }
+    } else if (o2n_nvn_gs_fold_wanted()) {
+        /* The geometry shader fold waits for the bench's layer probes: run
+           those alone, or the fold stays off in every boot without
+           Diagnostics. */
+        NvnCall bc = {.op = NC_GPU_BENCH, .a = {1}};
+        uint32_t brc = o2n_gfx_run(o2n_nvn_service, &bc, CSTEST_RPC_MS);
+        if (brc || bc.result) {
+            O2N_ERR("NVN self-test: layer probes: 0x%x / 0x%x", brc, bc.result);
         }
     }
 out:

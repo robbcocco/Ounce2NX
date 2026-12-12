@@ -19,9 +19,27 @@
  *  - the same 1-input draw through a pass-through geometry shader as the
  *    offline translator writes it, to 1 viewport and to 4 (a shadow map's
  *    cascades; each the whole target, scissored to a quarter), and to 4
- *    with the viewport mask written by the vertex shader and no geometry
- *    shader; after the timing, the pixels drawn in each quarter show
- *    whether both ways reached all 4 viewports.
+ *    and to 1 with the viewport mask written by the vertex shader and no
+ *    geometry shader; after the timing, the pixels drawn in each quarter
+ *    show whether both 4-viewport ways reached all 4 viewports;
+ *  - what shared vertices change: the same number of triangles in strip
+ *    order (each shares two vertices with the one before: about one vertex
+ *    shader run a triangle, as in a game's meshes), with their own vertices
+ *    and with shared ones, plain and through the geometry shader to 1
+ *    viewport (log_shared);
+ *  - a shadow map's 4 cascades as the 4 layers of a depth texture, depth
+ *    test and write on: through a geometry shader that sends each viewport's
+ *    copy to its own layer (what a translated pass-through shader does), and
+ *    as 4 plain draws with no geometry stage, each with one viewport's
+ *    scissor and its layer set in GPU register 0x573, the layer register
+ *    (log_layers), and with the viewport mask and layer 0 written by the
+ *    vertex shader, the layer made relative to the viewport by GPU
+ *    register 0x47c set by hand; after the timing, each layer is read back
+ *    to show where every draw landed, also next to a near triangle in
+ *    another layer (does Zcull keep the layers apart?) and after the
+ *    register is put back (layer_probe). These probes alone (layers_only,
+ *    no timing) also run in a boot without Diagnostics when the game folds
+ *    geometry shader draws (gpu_gs_fold), since the fold waits for them.
  *
  *  - a clustered lighting shader's light loop reading its index list and the
  *    lights' data as texel buffers, and as 2D rows of 16384 texels of a
@@ -30,14 +48,24 @@
  * Each batch runs between full barriers and two GPU timestamps, twice; the
  * second run counts. The cost of a draw is the batch's time less the empty
  * batch's, divided by the draws. One log line per batch, with the raw
- * ticks. Ticks are converted at 614.4 a microsecond, the rate the frame
+ * ticks, and for the single draws the vertex shader runs and the primitives
+ * that reached the clipper (the GPU's counters, read around the first run).
+ * Ticks are converted at 614.4 a microsecond, the rate the frame
  * pacing report measures against the CPU clock. The GPU clock is whatever
  * the system set at boot, so compare batches with each other.
+ *
+ * The batches run in groups, safest first, and each group's lines are
+ * logged before the next group starts: deko3d's own commands into the
+ * colour target, then the depth layers through the geometry shader, then
+ * the batches that write the layer register by hand, then the one that
+ * writes register 0x47c by hand. A group whose GPU work does not finish
+ * ends the bench with a line that names the batch.
  */
 #include <switch.h>
 
 #include <deko3d.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "nvn_priv.h"
@@ -51,17 +79,34 @@
 #include "benchfat8_vsh_dksh.h"
 #include "benchgs1_gsh_dksh.h"
 #include "benchgs4_gsh_dksh.h"
+#include "benchgsl4_gsh_dksh.h"
+#include "benchmask1_vsh_dksh.h"
 #include "benchmask4_vsh_dksh.h"
+#include "benchmasklayer4_vsh_dksh.h"
 #include "benchpos_vsh_dksh.h"
 #include "selftest_fsh_dksh.h"
 #include "selftest_vsh_dksh.h"
 
 #define BENCH_DRAWS 1000u
 #define BENCH_VERTS 30000u /* a multiple of 3 */
+#define BENCH_TRIS (BENCH_VERTS / 3u)
 #define BENCH_GAME_VERTS 402u
 #define BENCH_CMD_SIZE (1u << 20)
 #define BENCH_RT 64u
 #define BENCH_WAIT_NS 2000000000ll
+/* The depth target's layers, one a viewport. A layer batch's viewport i is
+   scissored to band i: BAND columns, the whole height. Columns, not
+   quarters: where a band lands does not depend on the device's origin, so
+   a readback tells which draw drew it. */
+#define BENCH_LAYERS 4u
+#define BAND (BENCH_RT / BENCH_LAYERS)
+/* The strip triangles: STRIPS rows of STRIP_CELLS two-pixel squares, each
+   square two triangles. A row has its own STRIP_VERTS vertices. */
+#define STRIP_CELLS 25u
+#define STRIP_VERTS (2u * STRIP_CELLS + 2u)
+#define STRIPS (BENCH_VERTS / (6u * STRIP_CELLS))
+_Static_assert(STRIPS * STRIP_CELLS * 6u == BENCH_VERTS, "whole strips");
+_Static_assert(STRIP_CELLS <= BENCH_RT / 2u - 1u, "a strip fits the target");
 
 typedef struct {
     float pos[4], colour[4], tex[4];
@@ -76,18 +121,45 @@ typedef struct {
 #define BENCH_UBO_B 0x100u
 #define BENCH_IDX16 0x200u
 #define BENCH_TRI (24u * sizeof(Vertex))
+#define BENCH_COVER (40u * sizeof(Vertex)) /* one nearer triangle over the whole target */
 #define BENCH_DEGEN (100u * sizeof(Vertex))
 #define BENCH_SPREAD ((200u + BENCH_VERTS) * sizeof(Vertex))
 #define BENCH_IDX32 0x2c2000u
 #define BENCH_FAT (0x300000u / sizeof(FatVertex) * sizeof(FatVertex) + sizeof(FatVertex))
-#define BENCH_DATA_SIZE 0x900000u
+#define BENCH_STRIP (0x810000u / sizeof(Vertex) * sizeof(Vertex) + sizeof(Vertex))
+#define BENCH_GRID (0x980000u / sizeof(Vertex) * sizeof(Vertex) + sizeof(Vertex))
+#define BENCH_GRID_IDX 0xa00000u
+/* The depth target's layers read back, twice: cleared, and after a layer
+   probe's draws. 4 bytes a pixel. */
+#define BENCH_LAYER_BYTES (BENCH_RT * BENCH_RT * 4u)
+#define BENCH_SHOT 0xa40000u
+#define BENCH_SHOT_SIZE (BENCH_LAYERS * BENCH_LAYER_BYTES)
+#define BENCH_DATA_SIZE 0xb00000u
 #define BENCH_PROBE (BENCH_DATA_SIZE - BENCH_RT * BENCH_RT * 4u) /* the target read back */
-_Static_assert(BENCH_TRI >= BENCH_IDX16 + 6 && BENCH_TRI + 3 * sizeof(Vertex) <= BENCH_DEGEN &&
+_Static_assert(BENCH_TRI >= BENCH_IDX16 + 6 && BENCH_TRI + 3 * sizeof(Vertex) <= BENCH_COVER &&
+                   BENCH_COVER + 3 * sizeof(Vertex) <= BENCH_DEGEN &&
                    BENCH_DEGEN + BENCH_VERTS * sizeof(Vertex) <= BENCH_SPREAD &&
                    BENCH_SPREAD + BENCH_VERTS * sizeof(Vertex) <= BENCH_IDX32 &&
                    BENCH_IDX32 + BENCH_VERTS * 4u <= BENCH_FAT &&
-                   BENCH_FAT + BENCH_VERTS * sizeof(FatVertex) <= BENCH_PROBE,
+                   BENCH_FAT + BENCH_VERTS * sizeof(FatVertex) <= BENCH_STRIP &&
+                   BENCH_STRIP + BENCH_VERTS * sizeof(Vertex) <= BENCH_GRID &&
+                   BENCH_GRID + STRIPS * STRIP_VERTS * sizeof(Vertex) <= BENCH_GRID_IDX &&
+                   BENCH_GRID_IDX + BENCH_VERTS * 4u <= BENCH_SHOT &&
+                   BENCH_SHOT + 2u * BENCH_SHOT_SIZE <= BENCH_PROBE,
                "bench data layout");
+
+/* GPU register 0x573, the layer register (NVIDIA's SET_RT_LAYER). deko3d
+   sets it to RT_LAYER_FROM_SHADERS for every queue: the shaders' layer
+   output picks the layer of a layered target. With bit 16 clear, bits 0..15
+   are the layer, whatever the shaders write. */
+#define M_RT_LAYER 0x573u
+#define RT_LAYER_FROM_SHADERS 0x10000u
+/* GPU register 0x47c (NVIDIA's SET_OFFSET_RENDER_TARGET_INDEX): 1 adds the
+   viewport index to the layer. deko3d writes it from a geometry shader's
+   header when it binds one, and 0 when a bind leaves the stage empty. */
+#define M_LAYER_BY_VIEWPORT 0x47cu
+/* third_party/deko3d (o2n-deko3d-zcull.patch): one 3D engine method. */
+void o2nCmdBufSetMethod3D(DkCmdBuf obj, uint32_t method, uint32_t value);
 
 enum {
     B_EMPTY,
@@ -116,8 +188,29 @@ enum {
     B_VERTS_GS1,
     B_VERTS_GS4,
     B_VERTS_MASK4,
+    B_VERTS_MASK1,
+    B_STRIP_POS1,
+    B_STRIP_GS1,
+    B_GRID_POS1,
+    B_GRID_GS1,
+    B_LAYER_PLAIN, /* the first batch into the depth layers */
+    B_LAYER_GS4,
+    B_LAYER_GRID_GS4,
+    B_LAYER_REG4, /* the first batch that writes the layer register */
+    B_LAYER_GRID_REG4,
+    B_LAYER_MASK4, /* the first batch that writes register 0x47c */
     B_COUNT
 };
+
+/* The timestamps block: two reports a batch at t * 32, from BENCH_CTR the
+   counters of a single draw (four reports a batch), from BENCH_ZC the
+   Zcull counters around a layer probe's draws (two reports a probe). */
+#define BENCH_TS_SIZE 0x2000u
+#define BENCH_CTR 0x1000u
+#define BENCH_ZC 0x1c00u
+_Static_assert(B_COUNT * 32u <= BENCH_CTR && BENCH_CTR + B_COUNT * 64u <= BENCH_ZC &&
+                   BENCH_ZC + 8u * 32u <= BENCH_TS_SIZE,
+               "timestamps and counters fit their block");
 
 enum {
     SH_VSH,
@@ -129,17 +222,28 @@ enum {
     SH_CONST_FSH,
     SH_GS1_GSH,
     SH_GS4_GSH,
+    SH_GSL4_GSH,
     SH_MASK4_VSH,
+    SH_MASK1_VSH,
+    SH_MASKL4_VSH,
     SH_COUNT
 };
 enum { L_THIN3, L_THIN1, L_FAT3, L_FAT11 }; /* vertex layouts: attributes, stride */
-enum { V_TRI, V_DEGEN, V_SPREAD, V_FAT };   /* where a batch's vertices start */
+/* Where a batch's vertices start. V_STRIP: the strip triangles with a
+   vertex of their own for every corner; V_GRID: the same triangles' shared
+   vertices, drawn with their index list. */
+enum { V_TRI, V_DEGEN, V_SPREAD, V_FAT, V_STRIP, V_GRID };
 
 typedef struct {
     const char *name;
     uint8_t vs, fs, layout, verts;
-    uint8_t gs;  /* geometry shader + 1, 0 none */
-    uint8_t vp4; /* 4 viewports: the whole target, scissored to a quarter each */
+    uint8_t gs;     /* geometry shader + 1, 0 none */
+    uint8_t vp4;    /* 4 viewports: the whole target, scissored to a quarter (a band) each */
+    uint8_t layers; /* into the 4-layer depth target, depth test and write on */
+    uint8_t reg4;   /* 4 draws, each with one viewport's scissor and its layer in
+                       the layer register */
+    uint8_t vprel;  /* the layer relative to the viewport by register 0x47c, set
+                       after the shader bind and put back after the draw */
 } Batch;
 
 static const Batch k_batch[B_COUNT] = {
@@ -185,11 +289,37 @@ static const Batch k_batch[B_COUNT] = {
     [B_VERTS_MASK4] = {"two-pixel triangles, 1 input, viewport mask from the vertex shader, "
                        "4 viewports",
                        SH_MASK4_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD, 0, 1},
+    [B_VERTS_MASK1] = {"two-pixel triangles, 1 input, viewport mask from the vertex shader, "
+                       "1 viewport",
+                       SH_MASK1_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD, 0, 0},
+    [B_STRIP_POS1] = {"strip triangles, own vertices, 1 input, no outputs", SH_POS_VSH,
+                      SH_CONST_FSH, L_THIN1, V_STRIP},
+    [B_STRIP_GS1] = {"strip triangles, own vertices, pass-through geometry shader, 1 viewport",
+                     SH_POS_VSH, SH_CONST_FSH, L_THIN1, V_STRIP, SH_GS1_GSH + 1, 0},
+    [B_GRID_POS1] = {"strip triangles, shared vertices, 1 input, no outputs", SH_POS_VSH,
+                     SH_CONST_FSH, L_THIN1, V_GRID},
+    [B_GRID_GS1] = {"strip triangles, shared vertices, pass-through geometry shader, 1 viewport",
+                    SH_POS_VSH, SH_CONST_FSH, L_THIN1, V_GRID, SH_GS1_GSH + 1, 0},
+    [B_LAYER_PLAIN] = {"depth layers, two-pixel triangles, plain draw into layer 0", SH_POS_VSH,
+                       SH_CONST_FSH, L_THIN1, V_SPREAD, 0, 0, 1, 0},
+    [B_LAYER_GS4] = {"depth layers, two-pixel triangles, geometry shader to 4 viewports and "
+                     "layers",
+                     SH_POS_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD, SH_GSL4_GSH + 1, 1, 1, 0},
+    [B_LAYER_GRID_GS4] = {"depth layers, strip triangles, shared vertices, geometry shader to 4 "
+                          "viewports and layers",
+                          SH_POS_VSH, SH_CONST_FSH, L_THIN1, V_GRID, SH_GSL4_GSH + 1, 1, 1, 0},
+    [B_LAYER_REG4] = {"depth layers, two-pixel triangles, 4 plain draws, layer by register",
+                      SH_POS_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD, 0, 0, 1, 1},
+    [B_LAYER_GRID_REG4] = {"depth layers, strip triangles, shared vertices, 4 plain draws, layer "
+                           "by register",
+                           SH_POS_VSH, SH_CONST_FSH, L_THIN1, V_GRID, 0, 0, 1, 1},
+    [B_LAYER_MASK4] = {"depth layers, two-pixel triangles, viewport mask and layer from the "
+                       "vertex shader, layer by viewport set by hand",
+                       SH_MASKL4_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD, 0, 1, 1, 0, 1},
 };
 
-
 typedef struct {
-    DkMemBlock code, data, ts, img, cmd;
+    DkMemBlock code, data, ts, img, zimg, cmd;
     DkQueue q;
     DkCmdBuf cb;
 } Res;
@@ -198,6 +328,7 @@ typedef struct {
     DkCmdBuf cb;
     DkGpuAddr data, ts;
     DkImageView *view;
+    DkImageView *zview; /* the depth target: all its layers */
     const DkShader *sh[SH_COUNT];
     DkVtxAttribState thin_attr[3], fat_attr[11];
     DkVtxBufferState thin_buf, fat_buf;
@@ -205,7 +336,11 @@ typedef struct {
     DkColorState cs;
     DkColorWriteState cws;
     DkDepthStencilState ds;
+    DkDepthStencilState zds; /* for the depth target: test and write on */
 } Bench;
+
+static const DkViewport k_vp = {0.0f, 0.0f, (float)BENCH_RT, (float)BENCH_RT, 0.0f, 1.0f};
+static const DkScissor k_full = {0, 0, BENCH_RT, BENCH_RT};
 
 static uint32_t up(uint32_t v, uint32_t a)
 {
@@ -220,8 +355,8 @@ static void release(Res *r)
     if (r->cb) {
         dkCmdBufDestroy(r->cb);
     }
-    DkMemBlock *mb[5] = {&r->cmd, &r->img, &r->ts, &r->data, &r->code};
-    for (unsigned i = 0; i < 5; i++) {
+    DkMemBlock *mb[6] = {&r->cmd, &r->zimg, &r->img, &r->ts, &r->data, &r->code};
+    for (unsigned i = 0; i < 6; i++) {
         if (*mb[i]) {
             dkMemBlockDestroy(*mb[i]);
         }
@@ -249,35 +384,116 @@ static void bench_layout(const Bench *b, const Batch *k)
     dkCmdBufBindVtxBufferState(b->cb, fat ? &b->fat_buf : &b->thin_buf, 1);
 }
 
-/* Binds the target and every state the batch's draws need. */
-static void bench_state(const Bench *b, unsigned t)
+/* Scissor i of a 4-viewport batch. Each viewport is the whole target and
+   its scissor a quarter of it (a band for the depth layers), so a triangle
+   is drawn only by the viewport of its quarter (the others set it up and
+   cut it away). */
+static DkScissor bench_scissor(const Batch *k, uint32_t i)
+{
+    const uint32_t h = BENCH_RT / 2u;
+    if (k->layers) {
+        return (DkScissor){i * BAND, 0, BAND, BENCH_RT};
+    }
+    return (DkScissor){(i & 1u) * h, (i >> 1) * h, h, h};
+}
+
+/* The batch's target: the colour image, or the depth image's layers alone
+   (a shadow map's pass has no colour target). */
+static void bench_target(const Bench *b, const Batch *k)
+{
+    if (k->layers) {
+        dkCmdBufBindRenderTargets(b->cb, NULL, 0, b->zview);
+    } else {
+        dkCmdBufBindRenderTarget(b->cb, b->view, NULL);
+    }
+}
+
+/* Clears every layer of the bound depth target to the far plane. A clear
+   keeps to scissor 0: that is the whole target first. The bench clears
+   only while the layer register is as deko3d left it. */
+static void bench_clear_layers(const Bench *b)
+{
+    dkCmdBufSetViewports(b->cb, 0, &k_vp, 1);
+    dkCmdBufSetScissors(b->cb, 0, &k_full, 1);
+    dkCmdBufBindDepthStencilState(b->cb, &b->zds);
+    dkCmdBufClearDepthStencil(b->cb, true, 1.0f, 0, 0);
+}
+
+/* Every state the batch's draws need but the target. */
+static void bench_draw_state(const Bench *b, unsigned t)
 {
     DkCmdBuf cb = b->cb;
-    dkCmdBufBindRenderTarget(cb, b->view, NULL);
-    /* 4 viewports: each the whole target, scissored to a quarter of it, so
-       a triangle is drawn only by the viewport of its quarter (the others
-       set it up and cut it away). */
-    const DkViewport vp = {0.0f, 0.0f, (float)BENCH_RT, (float)BENCH_RT, 0.0f, 1.0f};
-    const DkViewport vps[4] = {vp, vp, vp, vp};
-    const uint32_t h = BENCH_RT / 2u;
-    const DkScissor sc[4] = {{0, 0, h, h}, {h, 0, h, h}, {0, h, h, h}, {h, h, h, h}};
-    const DkScissor full = {0, 0, BENCH_RT, BENCH_RT};
-    if (k_batch[t].vp4) {
+    const Batch *k = &k_batch[t];
+    if (k->vp4) {
+        const DkViewport vps[4] = {k_vp, k_vp, k_vp, k_vp};
+        DkScissor sc[4];
+        for (uint32_t i = 0; i < 4; i++) {
+            sc[i] = bench_scissor(k, i);
+        }
         dkCmdBufSetViewports(cb, 0, vps, 4);
         dkCmdBufSetScissors(cb, 0, sc, 4);
     } else {
-        dkCmdBufSetViewports(cb, 0, &vp, 1);
-        dkCmdBufSetScissors(cb, 0, &full, 1);
+        dkCmdBufSetViewports(cb, 0, &k_vp, 1);
+        dkCmdBufSetScissors(cb, 0, &k_full, 1);
     }
     dkCmdBufBindRasterizerState(cb, &b->rs);
     dkCmdBufBindColorState(cb, &b->cs);
     dkCmdBufBindColorWriteState(cb, &b->cws);
-    dkCmdBufBindDepthStencilState(cb, &b->ds);
+    dkCmdBufBindDepthStencilState(cb, k->layers ? &b->zds : &b->ds);
     dkCmdBufBindUniformBuffer(cb, DkStage_Vertex, 0, b->data + BENCH_UBO_A,
                               DK_UNIFORM_BUF_ALIGNMENT);
     dkCmdBufBindVtxBuffer(cb, 0, b->data, BENCH_DATA_SIZE);
-    bench_layout(b, &k_batch[t]);
-    bench_shaders(b, &k_batch[t]);
+    bench_layout(b, k);
+    bench_shaders(b, k);
+    if (k->vprel) {
+        /* After the bind: a bind with no geometry shader writes 0 there. */
+        o2nCmdBufSetMethod3D(cb, M_LAYER_BY_VIEWPORT, 1);
+    }
+}
+
+/* Binds the target and every state the batch's draws need. The depth
+   target's layers are cleared first, as a game clears its shadow map
+   before it draws into it. */
+static void bench_state(const Bench *b, unsigned t)
+{
+    bench_target(b, &k_batch[t]);
+    if (k_batch[t].layers) {
+        bench_clear_layers(b);
+    }
+    bench_draw_state(b, t);
+}
+
+/* One draw of a single-draw batch's BENCH_VERTS vertices (the index buffer
+   of V_GRID bound). */
+static void bench_draw(const Bench *b, const Batch *k)
+{
+    if (k->verts == V_GRID) {
+        dkCmdBufDrawIndexed(b->cb, DkPrimitive_Triangles, BENCH_VERTS, 1, 0,
+                            (int32_t)(BENCH_GRID / sizeof(Vertex)), 0);
+        return;
+    }
+    const uint32_t first = k->verts == V_DEGEN    ? BENCH_DEGEN / sizeof(Vertex)
+                           : k->verts == V_SPREAD ? BENCH_SPREAD / sizeof(Vertex)
+                           : k->verts == V_FAT    ? BENCH_FAT / sizeof(FatVertex)
+                           : k->verts == V_STRIP  ? BENCH_STRIP / sizeof(Vertex)
+                                                  : BENCH_TRI / sizeof(Vertex);
+    dkCmdBufDraw(b->cb, DkPrimitive_Triangles, BENCH_VERTS, 1, first, 0);
+}
+
+/* What the runtime would send in place of a pass-through geometry shader to
+   4 viewports with a viewport-relative layer: each viewport and its scissor
+   as viewport 0 and scissor 0, its layer in the layer register, the draw;
+   then the register as deko3d left it. */
+static void bench_reg4(const Bench *b, const Batch *k)
+{
+    for (uint32_t i = 0; i < BENCH_LAYERS; i++) {
+        const DkScissor sc = bench_scissor(k, i);
+        dkCmdBufSetViewports(b->cb, 0, &k_vp, 1);
+        dkCmdBufSetScissors(b->cb, 0, &sc, 1);
+        o2nCmdBufSetMethod3D(b->cb, M_RT_LAYER, i);
+        bench_draw(b, k);
+    }
+    o2nCmdBufSetMethod3D(b->cb, M_RT_LAYER, RT_LAYER_FROM_SHADERS);
 }
 
 static void bench_body(const Bench *b, unsigned t)
@@ -285,10 +501,6 @@ static void bench_body(const Bench *b, unsigned t)
     DkCmdBuf cb = b->cb;
     const Batch *k = &k_batch[t];
     const uint32_t tri = BENCH_TRI / sizeof(Vertex), spread = BENCH_SPREAD / sizeof(Vertex);
-    const uint32_t first_v = k->verts == V_DEGEN    ? BENCH_DEGEN / sizeof(Vertex)
-                             : k->verts == V_SPREAD ? spread
-                             : k->verts == V_FAT    ? BENCH_FAT / sizeof(FatVertex)
-                                                    : tri;
     if (t == B_EMPTY) {
         return;
     }
@@ -298,7 +510,17 @@ static void bench_body(const Bench *b, unsigned t)
         return;
     }
     if (t >= B_VERTS_CULLED) {
-        dkCmdBufDraw(cb, DkPrimitive_Triangles, BENCH_VERTS, 1, first_v, 0);
+        if (k->verts == V_GRID) {
+            dkCmdBufBindIdxBuffer(cb, DkIdxFormat_Uint32, b->data + BENCH_GRID_IDX);
+        }
+        if (k->reg4) {
+            bench_reg4(b, k);
+        } else {
+            bench_draw(b, k);
+        }
+        if (k->vprel) {
+            o2nCmdBufSetMethod3D(cb, M_LAYER_BY_VIEWPORT, 0);
+        }
         return;
     }
     for (uint32_t i = 0; i < BENCH_DRAWS; i++) {
@@ -372,10 +594,11 @@ static uint64_t ticks_ns(uint64_t ticks)
 }
 
 /* Fills the data block: two copies of the transform, a two-pixel triangle
-   at the target's centre (it covers pixel centres), BENCH_VERTS vertices at
-   one point (zero-area triangles), BENCH_VERTS vertices as two-pixel
-   triangles over the target, their indices, and the same triangles as
-   11-attribute vertices. */
+   at the target's centre (it covers pixel centres), one triangle over the
+   whole target nearer than all others, BENCH_VERTS vertices at one point
+   (zero-area triangles), BENCH_VERTS vertices as two-pixel triangles over
+   the target, their indices, the same triangles as 11-attribute vertices,
+   and the strip triangles. */
 static void fill(uint8_t *p)
 {
     const float transform[4] = {1.0f, 1.0f, 0.0f, 0.0f};
@@ -388,6 +611,15 @@ static void fill(uint8_t *p)
     set_vertex(&v[0], 0.0f, 0.0f);
     set_vertex(&v[1], sz, 0.0f);
     set_vertex(&v[2], 0.0f, sz);
+    /* z 0.1 against the others' 0.5: nearer with either depth range of the
+       device (-1..1 or 0..1). */
+    v = (Vertex *)(p + BENCH_COVER);
+    set_vertex(&v[0], -1.0f, -1.0f);
+    set_vertex(&v[1], 3.0f, -1.0f);
+    set_vertex(&v[2], -1.0f, 3.0f);
+    for (uint32_t i = 0; i < 3; i++) {
+        v[i].pos[2] = 0.1f;
+    }
     v = (Vertex *)(p + BENCH_DEGEN);
     for (uint32_t i = 0; i < BENCH_VERTS; i++) {
         set_vertex(&v[i], 0.25f, 0.25f);
@@ -408,6 +640,33 @@ static void fill(uint8_t *p)
                 for (uint32_t c = 0; c < 4; c++) {
                     f[i + j].a[a][c] = a ? 0.05f : v[i + j].pos[c];
                 }
+            }
+        }
+    }
+    /* The strip triangles: STRIPS rows of STRIP_CELLS two-pixel squares on
+       the same grid, each square two triangles. In list order every
+       triangle but a row's first shares two vertices with the one before. A
+       row has its own vertices (BENCH_GRID, drawn with the index list), so
+       a triangle brings 1.04 new vertices however far back the GPU looks
+       for a vertex it has run already. BENCH_STRIP holds the same triangles
+       with a vertex of its own for every corner. */
+    Vertex *g = (Vertex *)(p + BENCH_GRID), *own = (Vertex *)(p + BENCH_STRIP);
+    uint32_t *gi = (uint32_t *)(p + BENCH_GRID_IDX);
+    const uint32_t rows = BENCH_RT / 2u - 1u;
+    for (uint32_t s = 0; s < STRIPS; s++) {
+        const uint32_t col = 1u + (s / rows) % (rows - STRIP_CELLS + 1u), base = s * STRIP_VERTS;
+        const float y = -1.0f + sz * (float)(1u + s % rows);
+        for (uint32_t i = 0; i <= STRIP_CELLS; i++) {
+            const float x = -1.0f + sz * (float)(col + i);
+            set_vertex(&g[base + 2u * i], x, y);
+            set_vertex(&g[base + 2u * i + 1u], x, y + sz);
+        }
+        for (uint32_t i = 0; i < STRIP_CELLS; i++) {
+            const uint32_t a = base + 2u * i, at = (s * STRIP_CELLS + i) * 6u;
+            const uint32_t corner[6] = {a, a + 2u, a + 1u, a + 2u, a + 3u, a + 1u};
+            for (uint32_t j = 0; j < 6; j++) {
+                gi[at + j] = corner[j];
+                own[at + j] = g[corner[j]];
             }
         }
     }
@@ -676,7 +935,354 @@ static bool viewport_probe(const Bench *b, const Res *r, const DkImageView *view
     return true;
 }
 
-void o2n_nvn_bench(DkDevice dev)
+/* Submits the command list and waits for it. False, with a line that names
+   `what`, when the GPU work did not finish. */
+static bool submit_wait(const Res *r, uint32_t e0, const char *what)
+{
+    dkQueueSubmitCommands(r->q, dkCmdBufFinishList(r->cb));
+    DkFence done;
+    dkQueueSignalFence(r->q, &done, true);
+    dkQueueFlush(r->q);
+    DkResult wr = dkFenceWait(&done, BENCH_WAIT_NS);
+    if (wr != DkResult_Success || o2n_nvn_dk_errors() != e0) {
+        O2N_ERR("gfx bench: %s: the GPU work did not finish (wait %d, deko3d errors %u)", what, wr,
+                o2n_nvn_dk_errors() - e0);
+        return false;
+    }
+    return true;
+}
+
+/* The GPU's counters for single-draw batch t, before (at 0) or after (at
+   32) its draws: vertex shader runs and primitives that reached the
+   clipper. */
+static void bench_counters(const Bench *b, unsigned t, uint32_t at)
+{
+    const DkGpuAddr a = b->ts + BENCH_CTR + t * 64u + at;
+    dkCmdBufReportCounter(b->cb, DkCounter_VertexShaderInvocations, a);
+    dkCmdBufReportCounter(b->cb, DkCounter_ClipperInputPrimitives, a + 16u);
+}
+
+/* Runs batches first..end-1 twice; the second run counts. The first run
+   also reads the counters around each single draw. False when the GPU work
+   did not finish. */
+static bool run_group(const Bench *b, const Res *r, unsigned first, unsigned end, uint32_t e0)
+{
+    for (unsigned pass = 0; pass < 2; pass++) {
+        for (unsigned t = first; t < end; t++) {
+            const bool count = pass == 0 && t >= B_VERTS_CULLED;
+            dkCmdBufClear(r->cb);
+            dkCmdBufAddMemory(r->cb, r->cmd, 0, BENCH_CMD_SIZE);
+            bench_state(b, t);
+            dkCmdBufBarrier(r->cb, DkBarrier_Full, 0);
+            if (count) {
+                bench_counters(b, t, 0);
+            }
+            dkCmdBufReportCounter(r->cb, DkCounter_Timestamp, b->ts + t * 32u);
+            bench_body(b, t);
+            dkCmdBufBarrier(r->cb, DkBarrier_Full, 0);
+            dkCmdBufReportCounter(r->cb, DkCounter_Timestamp, b->ts + t * 32u + 16u);
+            if (count) {
+                bench_counters(b, t, 32u);
+            }
+            if (!submit_wait(r, e0, k_batch[t].name)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Batch t's time in ticks; 0 when a timestamp is missing. */
+static uint64_t span_of(const volatile uint64_t *rep, unsigned t)
+{
+    uint64_t a = rep[t * 4u + 1u], e = rep[t * 4u + 3u];
+    return a && e > a ? e - a : 0;
+}
+
+/* Single-draw batch t's vertex shader runs and clipper primitives. */
+static bool counted(const volatile uint64_t *rep, unsigned t, uint64_t *vs, uint64_t *clip)
+{
+    const volatile uint64_t *c = rep + (BENCH_CTR + t * 64u) / 8u;
+    if (!c[1] || !c[3] || !c[5] || !c[7] || c[4] < c[0] || c[6] < c[2]) {
+        return false;
+    }
+    *vs = c[4] - c[0];
+    *clip = c[6] - c[2];
+    return true;
+}
+
+/* Single-draw batch t's time less the empty batch's, in picoseconds a
+   triangle fed in (BENCH_TRIS); -1 when not measured. */
+static int64_t ps_tri(const volatile uint64_t *rep, unsigned t)
+{
+    uint64_t s = span_of(rep, t), e = span_of(rep, B_EMPTY);
+    if (!s || !e) {
+        return -1;
+    }
+    return (int64_t)(ticks_ns((s > e ? s - e : 0) * 1000u) / BENCH_TRIS);
+}
+
+/* One line per batch of first..end-1. */
+static void log_group(const volatile uint64_t *rep, unsigned first, unsigned end)
+{
+    const uint64_t empty = span_of(rep, B_EMPTY);
+    for (unsigned t = first; t < end; t++) {
+        if (t == B_EMPTY) {
+            O2N_INFO("gfx bench: %u draws a batch into a %ux%u target, single draws of %u "
+                     "vertices; %s %lu ticks",
+                     BENCH_DRAWS, BENCH_RT, BENCH_RT, BENCH_VERTS, k_batch[B_EMPTY].name,
+                     (unsigned long)empty);
+            continue;
+        }
+        const uint64_t s = span_of(rep, t);
+        if (!s || !empty) {
+            O2N_INFO("gfx bench: %s: not measured (timestamps 0x%lx, 0x%lx)", k_batch[t].name,
+                     (unsigned long)rep[t * 4u + 1u], (unsigned long)rep[t * 4u + 3u]);
+            continue;
+        }
+        const uint64_t d = s > empty ? s - empty : 0;
+        uint64_t vs, clip;
+        if (t < B_VERTS_CULLED) {
+            O2N_INFO("gfx bench: %s: %lu ns a draw (%lu ticks)", k_batch[t].name,
+                     (unsigned long)(ticks_ns(d) / BENCH_DRAWS), (unsigned long)s);
+        } else if (counted(rep, t, &vs, &clip)) {
+            O2N_INFO("gfx bench: %s: %lu ps a vertex (%lu ticks; %lu vertex shader runs, %lu "
+                     "primitives at the clipper)",
+                     k_batch[t].name, (unsigned long)(ticks_ns(d * 1000u) / BENCH_VERTS),
+                     (unsigned long)s, (unsigned long)vs, (unsigned long)clip);
+        } else {
+            O2N_INFO("gfx bench: %s: %lu ps a vertex (%lu ticks; counters not read)",
+                     k_batch[t].name, (unsigned long)(ticks_ns(d * 1000u) / BENCH_VERTS),
+                     (unsigned long)s);
+        }
+    }
+}
+
+/* What shared vertices change: the strip triangles with their own and with
+   shared vertices, plain and through the geometry shader to 1 viewport, a
+   triangle each. */
+static void log_shared(const volatile uint64_t *rep)
+{
+    const int64_t own = ps_tri(rep, B_STRIP_POS1), shared = ps_tri(rep, B_GRID_POS1);
+    const int64_t gown = ps_tri(rep, B_STRIP_GS1), gshared = ps_tri(rep, B_GRID_GS1);
+    uint64_t vo, vs, clip;
+    if (own <= 0 || shared < 0 || gown < 0 || gshared < 0 ||
+        !counted(rep, B_STRIP_POS1, &vo, &clip) || !counted(rep, B_GRID_POS1, &vs, &clip)) {
+        O2N_INFO("gfx bench: shared vertices: not measured");
+        return;
+    }
+    /* Vertex shader runs a triangle, in hundredths. */
+    vo = vo * 100u / BENCH_TRIS;
+    vs = vs * 100u / BENCH_TRIS;
+    O2N_INFO_LONG("gfx bench: shared vertices: a plain triangle costs %ld ps with its own "
+                  "vertices (%lu.%02lu vertex shader runs a triangle) and %ld ps with shared "
+                  "ones (%lu.%02lu runs a triangle), %ld%%; the geometry shader to 1 viewport "
+                  "adds %ld and %ld ps a triangle",
+                  (long)own, (unsigned long)(vo / 100u), (unsigned long)(vo % 100u),
+                  (long)shared, (unsigned long)(vs / 100u), (unsigned long)(vs % 100u),
+                  (long)(shared * 100 / own), (long)(gown - own), (long)(gshared - shared));
+}
+
+/* The 4 layers by register against the geometry shader, a triangle fed in
+   each. */
+static void log_layers(const volatile uint64_t *rep)
+{
+    const int64_t g = ps_tri(rep, B_LAYER_GS4), r = ps_tri(rep, B_LAYER_REG4);
+    const int64_t gg = ps_tri(rep, B_LAYER_GRID_GS4), rg = ps_tri(rep, B_LAYER_GRID_REG4);
+    if (g <= 0 || r < 0 || gg <= 0 || rg < 0) {
+        O2N_INFO("gfx bench: depth layers: not measured");
+        return;
+    }
+    O2N_INFO("gfx bench: depth layers: 4 plain draws by layer register %ld ps a triangle, "
+             "geometry shader to 4 viewports and layers %ld (%ld%%); with shared vertices %ld "
+             "and %ld (%ld%%)",
+             (long)r, (long)g, (long)(r * 100 / g), (long)rg, (long)gg, (long)(rg * 100 / gg));
+}
+
+/* --- layer probes ---------------------------------------------------------------
+ *
+ * Each probe clears the depth target's 4 layers, reads them back, draws, and
+ * reads them back again. A pixel counts as drawn where the two differ. The
+ * counts go by layer and by band of BAND columns (band i is viewport i's
+ * scissor). want: by layer, one character a band: '.' nothing drawn, 'T'
+ * the triangles (the first probe's pixels in that band), 'C' the whole band
+ * (the near triangle). */
+
+enum { LP_GS4, LP_REG4, LP_PUTBACK, LP_ZC_REG, LP_ZC_PLAIN, LP_VPREL, LP_COUNT };
+_Static_assert(LP_COUNT <= 8u, "the Zcull counters' room (BENCH_ZC)");
+
+/* The probes that came out as expected in this boot (bit = probe). */
+static uint32_t g_lp_ok;
+
+bool o2n_nvn_bench_layer_register_ok(void)
+{
+    const uint32_t need = 1u << LP_GS4 | 1u << LP_REG4 | 1u << LP_PUTBACK | 1u << LP_ZC_REG |
+                          1u << LP_ZC_PLAIN;
+    return (g_lp_ok & need) == need;
+}
+
+static const struct {
+    const char *name;
+    const char *want[BENCH_LAYERS];
+} k_lp[LP_COUNT] = {
+    [LP_GS4] = {"geometry shader to 4 viewports and layers", {"T...", ".T..", "..T.", "...T"}},
+    [LP_REG4] = {"4 plain draws, layer by register", {"T...", ".T..", "..T.", "...T"}},
+    [LP_PUTBACK] = {"4 plain draws by register, register put back, cleared, a plain draw",
+                    {"TTTT", "....", "....", "...."}},
+    [LP_ZC_REG] = {"near triangle into layer 0, then 4 plain draws by register",
+                   {"CCCC", ".T..", "..T.", "...T"}},
+    [LP_ZC_PLAIN] = {"near triangle into layer 2 by register, register put back, a plain draw",
+                     {"TTTT", "....", "CCCC", "...."}},
+    [LP_VPREL] = {"viewport mask and layer from the vertex shader, layer by viewport set by hand",
+                  {"T...", ".T..", "..T.", "...T"}},
+};
+
+/* Copies the depth target's layers to the data block at `at`, one after the
+   other, between full barriers. */
+static void lp_shot(const Bench *b, uint32_t at)
+{
+    dkCmdBufBarrier(b->cb, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    for (uint32_t l = 0; l < BENCH_LAYERS; l++) {
+        const DkImageRect rect = {0, 0, l, BENCH_RT, BENCH_RT, 1};
+        const DkCopyBuf dst = {b->data + at + l * BENCH_LAYER_BYTES, 0, 0};
+        dkCmdBufCopyImageToBuffer(b->cb, b->zview, &rect, &dst, 0);
+    }
+    dkCmdBufBarrier(b->cb, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+}
+
+/* Probe p's draws into the cleared layers. */
+static void lp_draws(const Bench *b, unsigned p)
+{
+    DkCmdBuf cb = b->cb;
+    const uint32_t cover = BENCH_COVER / sizeof(Vertex);
+    switch (p) {
+    case LP_GS4:
+        bench_draw_state(b, B_LAYER_GS4);
+        bench_body(b, B_LAYER_GS4);
+        break;
+    case LP_REG4:
+        bench_draw_state(b, B_LAYER_REG4);
+        bench_body(b, B_LAYER_REG4);
+        break;
+    case LP_PUTBACK:
+        bench_draw_state(b, B_LAYER_PLAIN);
+        bench_body(b, B_LAYER_PLAIN);
+        break;
+    case LP_ZC_REG:
+        /* Layer 0 holds a nearer depth everywhere: if Zcull took it for
+           the other layers, their draws would be culled. */
+        bench_draw_state(b, B_LAYER_PLAIN);
+        dkCmdBufDraw(cb, DkPrimitive_Triangles, 3, 1, cover, 0);
+        bench_draw_state(b, B_LAYER_REG4);
+        bench_body(b, B_LAYER_REG4);
+        break;
+    case LP_ZC_PLAIN:
+        /* The same the other way: the near triangle in layer 2 by register,
+           then a plain draw into layer 0. */
+        bench_draw_state(b, B_LAYER_PLAIN);
+        o2nCmdBufSetMethod3D(cb, M_RT_LAYER, 2);
+        dkCmdBufDraw(cb, DkPrimitive_Triangles, 3, 1, cover, 0);
+        o2nCmdBufSetMethod3D(cb, M_RT_LAYER, RT_LAYER_FROM_SHADERS);
+        bench_body(b, B_LAYER_PLAIN);
+        break;
+    case LP_VPREL:
+        bench_draw_state(b, B_LAYER_MASK4);
+        bench_body(b, B_LAYER_MASK4);
+        break;
+    default:
+        break;
+    }
+}
+
+/* Runs probe p and logs its counts. tri: the triangles' pixels in each band,
+   set by LP_GS4 (its layer i, band i) and compared by the others. False
+   when the GPU work did not finish. */
+static bool layer_probe(const Bench *b, const Res *r, unsigned p, uint32_t e0,
+                        uint32_t tri[BENCH_LAYERS])
+{
+    DkCmdBuf cb = r->cb;
+    dkCmdBufClear(cb);
+    dkCmdBufAddMemory(cb, r->cmd, 0, BENCH_CMD_SIZE);
+    if (p == LP_PUTBACK) {
+        /* The register's last value before the put-back is a layer. */
+        bench_state(b, B_LAYER_REG4);
+        bench_body(b, B_LAYER_REG4);
+    }
+    bench_target(b, &k_batch[B_LAYER_PLAIN]);
+    bench_clear_layers(b);
+    lp_shot(b, BENCH_SHOT);
+    /* The GPU's 4 Zcull counters around the draws (what each counts is not
+       documented; all 0 would mean Zcull did nothing). */
+    const DkGpuAddr zc = b->ts + BENCH_ZC + p * 32u;
+    dkCmdBufReportCounter(cb, DkCounter_ZcullStats, zc);
+    lp_draws(b, p);
+    dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+    dkCmdBufReportCounter(cb, DkCounter_ZcullStats, zc + 16u);
+    lp_shot(b, BENCH_SHOT + BENCH_SHOT_SIZE);
+    char what[128];
+    snprintf(what, sizeof(what), "layer probe, %s", k_lp[p].name);
+    if (!submit_wait(r, e0, what)) {
+        return false;
+    }
+    const volatile uint32_t *z =
+        (const volatile uint32_t *)((const uint8_t *)dkMemBlockGetCpuAddr(r->ts) + BENCH_ZC +
+                                    p * 32u);
+    const uint8_t *d = (const uint8_t *)dkMemBlockGetCpuAddr(r->data);
+    const uint32_t *before = (const uint32_t *)(d + BENCH_SHOT);
+    const uint32_t *after = (const uint32_t *)(d + BENCH_SHOT + BENCH_SHOT_SIZE);
+    uint32_t n[BENCH_LAYERS][BENCH_LAYERS] = {{0}};
+    for (uint32_t l = 0; l < BENCH_LAYERS; l++) {
+        for (uint32_t y = 0; y < BENCH_RT; y++) {
+            for (uint32_t x = 0; x < BENCH_RT; x++) {
+                const uint32_t i = (l * BENCH_RT + y) * BENCH_RT + x;
+                n[l][x / BAND] += before[i] != after[i];
+            }
+        }
+    }
+    if (p == LP_GS4) {
+        for (uint32_t i = 0; i < BENCH_LAYERS; i++) {
+            tri[i] = n[i][i];
+        }
+    }
+    bool ok = true;
+    for (uint32_t l = 0; l < BENCH_LAYERS; l++) {
+        for (uint32_t i = 0; i < BENCH_LAYERS; i++) {
+            const char w = k_lp[p].want[l][i];
+            if (w == 'T') {
+                ok = ok && n[l][i] && n[l][i] == tri[i];
+            } else {
+                ok = ok && n[l][i] == (w == 'C' ? BAND * BENCH_RT : 0u);
+            }
+        }
+    }
+    char got[224];
+    int at = 0;
+    for (uint32_t l = 0; l < BENCH_LAYERS && at >= 0 && (size_t)at < sizeof(got); l++) {
+        at += snprintf(got + at, sizeof(got) - (size_t)at, "%slayer %u: %u %u %u %u",
+                       l ? "; " : "", l, n[l][0], n[l][1], n[l][2], n[l][3]);
+    }
+    if (at >= 0 && (size_t)at < sizeof(got)) {
+        snprintf(got + at, sizeof(got) - (size_t)at, "; Zcull counters +%u +%u +%u +%u",
+                 z[4] - z[0], z[5] - z[1], z[6] - z[2], z[7] - z[3]);
+    }
+    /* The verdict first: a long line goes out in pieces. */
+    if (ok) {
+        g_lp_ok |= 1u << p;
+        O2N_INFO_LONG("gfx bench: layer probe, %s: as expected; pixels drawn by band of %u "
+                      "columns: %s",
+                      k_lp[p].name, BAND, got);
+    } else {
+        o2n_log_long(O2N_LOG_ERROR,
+                     "gfx bench: layer probe, %s: WRONG, expected by layer %s %s %s %s (T: the "
+                     "first probe's pixels in that band, C: all %u); pixels drawn by band of %u "
+                     "columns: %s",
+                     k_lp[p].name, k_lp[p].want[0], k_lp[p].want[1], k_lp[p].want[2],
+                     k_lp[p].want[3], BAND * BENCH_RT, BAND, got);
+    }
+    return true;
+}
+
+void o2n_nvn_bench(DkDevice dev, bool layers_only)
 {
     u64 t0 = armGetSystemTick();
     Res r = {0};
@@ -693,7 +1299,10 @@ void o2n_nvn_bench(DkDevice dev)
         [SH_CONST_FSH] = {benchconst_fsh_dksh, benchconst_fsh_dksh_size},
         [SH_GS1_GSH] = {benchgs1_gsh_dksh, benchgs1_gsh_dksh_size},
         [SH_GS4_GSH] = {benchgs4_gsh_dksh, benchgs4_gsh_dksh_size},
+        [SH_GSL4_GSH] = {benchgsl4_gsh_dksh, benchgsl4_gsh_dksh_size},
         [SH_MASK4_VSH] = {benchmask4_vsh_dksh, benchmask4_vsh_dksh_size},
+        [SH_MASK1_VSH] = {benchmask1_vsh_dksh, benchmask1_vsh_dksh_size},
+        [SH_MASKL4_VSH] = {benchmasklayer4_vsh_dksh, benchmasklayer4_vsh_dksh_size},
     };
     /* DKSH: a 24-byte header (magic, header size, control size, code size,
        ...); the control section first, the code after it. */
@@ -721,7 +1330,7 @@ void o2n_nvn_bench(DkDevice dev)
     r.code = o2n_nvn_memblock(&mm);
     dkMemBlockMakerDefaults(&mm, dev, BENCH_DATA_SIZE);
     r.data = r.code ? o2n_nvn_memblock(&mm) : NULL;
-    dkMemBlockMakerDefaults(&mm, dev, DK_MEMBLOCK_ALIGNMENT);
+    dkMemBlockMakerDefaults(&mm, dev, BENCH_TS_SIZE);
     r.ts = r.data ? o2n_nvn_memblock(&mm) : NULL;
     dkMemBlockMakerDefaults(&mm, dev, BENCH_CMD_SIZE);
     r.cmd = r.ts ? o2n_nvn_memblock(&mm) : NULL;
@@ -739,7 +1348,25 @@ void o2n_nvn_bench(DkDevice dev)
                                DK_MEMBLOCK_ALIGNMENT));
     mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
     r.img = r.cmd ? o2n_nvn_memblock(&mm) : NULL;
-    if (!r.img) {
+    /* The depth target: a 2D array of BENCH_LAYERS layers in Z24X8, the
+       format of a shadow map's depth texture (NVN format 0x33). */
+    DkImageLayoutMaker zm;
+    dkImageLayoutMakerDefaults(&zm, dev);
+    zm.type = DkImageType_2DArray;
+    zm.flags = DkImageFlags_UsageRender;
+    zm.format = DkImageFormat_Z24X8;
+    zm.dimensions[0] = BENCH_RT;
+    zm.dimensions[1] = BENCH_RT;
+    zm.dimensions[2] = BENCH_LAYERS;
+    DkImageLayout zlayout;
+    dkImageLayoutInitialize(&zlayout, &zm);
+    dkMemBlockMakerDefaults(&mm, dev,
+                            up(up((uint32_t)dkImageLayoutGetSize(&zlayout),
+                                  dkImageLayoutGetAlignment(&zlayout)),
+                               DK_MEMBLOCK_ALIGNMENT));
+    mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    r.zimg = r.img ? o2n_nvn_memblock(&mm) : NULL;
+    if (!r.zimg) {
         O2N_ERR("gfx bench: memory blocks (data 0x%x, commands 0x%x): failed", BENCH_DATA_SIZE,
                 BENCH_CMD_SIZE);
         release(&r);
@@ -779,9 +1406,13 @@ void o2n_nvn_bench(DkDevice dev)
     dkImageInitialize(&image, &layout, r.img, 0);
     DkImageView view;
     dkImageViewDefaults(&view, &image);
+    DkImage zimage;
+    dkImageInitialize(&zimage, &zlayout, r.zimg, 0);
+    DkImageView zview;
+    dkImageViewDefaults(&zview, &zimage);
     fill(dkMemBlockGetCpuAddr(r.data));
     volatile uint64_t *rep = dkMemBlockGetCpuAddr(r.ts);
-    for (unsigned i = 0; i < DK_MEMBLOCK_ALIGNMENT / 8u; i++) {
+    for (unsigned i = 0; i < BENCH_TS_SIZE / 8u; i++) {
         rep[i] = 0;
     }
 
@@ -791,6 +1422,7 @@ void o2n_nvn_bench(DkDevice dev)
     b.data = dkMemBlockGetGpuAddr(r.data);
     b.ts = dkMemBlockGetGpuAddr(r.ts);
     b.view = &view;
+    b.zview = &zview;
     for (unsigned i = 0; i < SH_COUNT; i++) {
         b.sh[i] = &sh[i];
     }
@@ -813,59 +1445,61 @@ void o2n_nvn_bench(DkDevice dev)
     dkDepthStencilStateDefaults(&b.ds);
     b.ds.depthTestEnable = false;
     b.ds.depthWriteEnable = false;
+    dkDepthStencilStateDefaults(&b.zds);
+    b.zds.depthTestEnable = true;
+    b.zds.depthWriteEnable = true;
+    b.zds.depthCompareOp = DkCompareOp_Less;
 
-    for (unsigned pass = 0; pass < 2; pass++) {
-        for (unsigned t = 0; t < B_COUNT; t++) {
-            dkCmdBufClear(r.cb);
-            dkCmdBufAddMemory(r.cb, r.cmd, 0, BENCH_CMD_SIZE);
-            bench_state(&b, t);
-            dkCmdBufBarrier(r.cb, DkBarrier_Full, 0);
-            dkCmdBufReportCounter(r.cb, DkCounter_Timestamp, b.ts + t * 32u);
-            bench_body(&b, t);
-            dkCmdBufBarrier(r.cb, DkBarrier_Full, 0);
-            dkCmdBufReportCounter(r.cb, DkCounter_Timestamp, b.ts + t * 32u + 16u);
-            dkQueueSubmitCommands(r.q, dkCmdBufFinishList(r.cb));
-            DkFence done;
-            dkQueueSignalFence(r.q, &done, true);
-            dkQueueFlush(r.q);
-            DkResult wr = dkFenceWait(&done, BENCH_WAIT_NS);
-            if (wr != DkResult_Success || o2n_nvn_dk_errors() != e0) {
-                O2N_ERR("gfx bench: %s: the GPU work did not finish (wait %d, deko3d errors %u)",
-                        k_batch[t].name, wr, o2n_nvn_dk_errors() - e0);
-                /* The queue may still run: its memory is not freed. */
+    uint32_t tri[BENCH_LAYERS] = {0};
+    if (layers_only) {
+        /* The probes the fold needs (o2n_nvn_bench_layer_register_ok); each
+           sets up its own targets and state. */
+        for (unsigned p = LP_GS4; p < LP_VPREL; p++) {
+            if (!layer_probe(&b, &r, p, e0, tri)) {
                 return;
             }
         }
+        release(&r);
+        O2N_INFO("gfx bench: layer probes for gpu_gs_fold done in %lu ms",
+                 (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ULL));
+        return;
     }
-
-    uint64_t span[B_COUNT];
-    bool have[B_COUNT];
-    for (unsigned t = 0; t < B_COUNT; t++) {
-        uint64_t a = rep[t * 4u + 1u], e = rep[t * 4u + 3u];
-        have[t] = a && e > a;
-        span[t] = have[t] ? e - a : 0;
+    /* On a return before release() the queue may still run: its memory is
+       not freed. Group 1: deko3d's own commands into the colour target. */
+    if (!run_group(&b, &r, B_EMPTY, B_LAYER_PLAIN, e0)) {
+        return;
     }
-    O2N_INFO("gfx bench: %u draws a batch into a %ux%u target, single draws of %u vertices; "
-             "%s %lu ticks",
-             BENCH_DRAWS, BENCH_RT, BENCH_RT, BENCH_VERTS, k_batch[B_EMPTY].name,
-             (unsigned long)span[B_EMPTY]);
-    for (unsigned t = B_DRAW; t < B_COUNT; t++) {
-        if (!have[t] || !have[B_EMPTY]) {
-            O2N_INFO("gfx bench: %s: not measured (timestamps 0x%lx, 0x%lx)", k_batch[t].name,
-                     (unsigned long)rep[t * 4u + 1u], (unsigned long)rep[t * 4u + 3u]);
-            continue;
-        }
-        uint64_t d = span[t] > span[B_EMPTY] ? span[t] - span[B_EMPTY] : 0;
-        if (t < B_VERTS_CULLED) {
-            O2N_INFO("gfx bench: %s: %lu ns a draw (%lu ticks)", k_batch[t].name,
-                     (unsigned long)(ticks_ns(d) / BENCH_DRAWS), (unsigned long)span[t]);
-        } else {
-            O2N_INFO("gfx bench: %s: %lu ps a vertex (%lu ticks)", k_batch[t].name,
-                     (unsigned long)(ticks_ns(d * 1000u) / BENCH_VERTS), (unsigned long)span[t]);
-        }
-    }
+    log_group(rep, B_EMPTY, B_LAYER_PLAIN);
+    log_shared(rep);
     if (!viewport_probe(&b, &r, &view, e0)) {
-        return; /* the queue may still run: its memory is not freed */
+        return;
+    }
+    /* Group 2: the depth layers, through the geometry shader. */
+    if (!run_group(&b, &r, B_LAYER_PLAIN, B_LAYER_REG4, e0)) {
+        return;
+    }
+    log_group(rep, B_LAYER_PLAIN, B_LAYER_REG4);
+    if (!layer_probe(&b, &r, LP_GS4, e0, tri)) {
+        return;
+    }
+    /* Group 3: the layer register written by hand. */
+    if (!run_group(&b, &r, B_LAYER_REG4, B_LAYER_MASK4, e0)) {
+        return;
+    }
+    log_group(rep, B_LAYER_REG4, B_LAYER_MASK4);
+    log_layers(rep);
+    for (unsigned p = LP_REG4; p < LP_VPREL; p++) {
+        if (!layer_probe(&b, &r, p, e0, tri)) {
+            return;
+        }
+    }
+    /* Group 4: register 0x47c written by hand. */
+    if (!run_group(&b, &r, B_LAYER_MASK4, B_COUNT, e0)) {
+        return;
+    }
+    log_group(rep, B_LAYER_MASK4, B_COUNT);
+    if (!layer_probe(&b, &r, LP_VPREL, e0, tri)) {
+        return;
     }
     release(&r);
     fetch_bench(dev);

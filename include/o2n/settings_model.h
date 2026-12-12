@@ -115,7 +115,9 @@ void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi);
    A game with a present gate (gi->has_present_gate) shows 60 / k frames a
    second, k from 1 to its present_gate_kmax: its choices are off and those
    rates from O2N_FPS_LIMIT_MIN up (one title: off, 30, 60), and a limit
-   between them is the rate it gives (40: 30). gi may be NULL. */
+   between them is the rate it gives (40: 30). The same for a game with
+   frame steps and no gate (gi->has_frame_steps, k up to its
+   frame_steps_kmax). gi may be NULL. */
 uint32_t o2n_fps_choice_count(const O2nGameInfo *gi);
 uint32_t o2n_fps_choice_value(const O2nGameInfo *gi, uint32_t index);
 uint32_t o2n_fps_choice_index(const O2nGameInfo *gi, uint32_t fps_limit);

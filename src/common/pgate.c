@@ -38,6 +38,11 @@ bool o2n_pgate_frame(O2nPgateFrames *f, uint32_t k, bool own)
     return false;
 }
 
+void o2n_pgate_restart(O2nPgateFrames *f)
+{
+    f->since = 0;
+}
+
 void o2n_pgate_ctl_init(O2nPgateCtl *c, uint32_t fps_limit, uint32_t k_max)
 {
     *c = (O2nPgateCtl){0};
@@ -117,6 +122,37 @@ uint32_t o2n_pgate_ctl_note_fewer(O2nPgateCtl *c, uint32_t group, uint64_t took_
         c->k = c->k_min;
     }
     return c->k;
+}
+
+void o2n_steps_init(O2nSteps *s, uint32_t fps_limit, uint32_t k_max)
+{
+    *s = (O2nSteps){0};
+    s->k_max = o2n_pgate_k_max(k_max);
+    s->k_min = o2n_pgate_k_min(fps_limit, s->k_max);
+}
+
+uint32_t o2n_steps_next(O2nSteps *s, uint64_t took_us)
+{
+    const int64_t frame = (int64_t)O2N_PGATE_FRAME_US;
+    uint32_t k = s->k_min;
+    if (!took_us || took_us > O2N_STEPS_GAP_US) {
+        s->gaps += took_us != 0;
+        s->carry_us = 0;
+    } else {
+        /* carry_us is at least -frame / 2, so t + frame / 2 is above 0. */
+        int64_t t = (int64_t)took_us + s->carry_us;
+        int64_t n = (t + frame / 2) / frame;
+        k = n < (int64_t)s->k_min ? s->k_min : n > (int64_t)s->k_max ? s->k_max : (uint32_t)n;
+        /* What the least and the most cut off is not owed: a frame shorter
+           than its hold is shown for the hold, and a game too slow for the
+           most runs slow. */
+        int64_t c = t - (int64_t)k * frame;
+        s->carry_us = (int32_t)(c < -frame / 2 ? -frame / 2 : c > frame / 2 ? frame / 2 : c);
+    }
+    s->frames++;
+    s->steps += k;
+    s->by_k[k]++;
+    return k;
 }
 
 int o2n_sgt_step(O2nSgtCount *c, uint64_t ns, uint64_t over, uint64_t under, uint32_t over_n,

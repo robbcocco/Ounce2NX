@@ -18,6 +18,40 @@ static bool same(const O2nPassShape *a, const O2nPassShape *b)
            a->ncolor == b->ncolor && a->nth == b->nth && a->cs == b->cs;
 }
 
+/* Whether b may be the pass of a at another size (o2n_pt_find). */
+static bool resized(const O2nPassShape *a, const O2nPassShape *b)
+{
+    if (a->cs || b->cs || a->cfmt != b->cfmt || a->dfmt != b->dfmt || a->ncolor != b->ncolor ||
+        a->nth != b->nth || !a->w || !a->h || !b->w || !b->h || (a->w == b->w && a->h == b->h)) {
+        return false;
+    }
+    const uint64_t x = (uint64_t)a->w * b->h, y = (uint64_t)b->w * a->h;
+    const uint64_t d = x > y ? x - y : y - x;
+    return d * 50u <= (x < y ? x : y) && 2u * (uint64_t)a->w <= 3u * (uint64_t)b->w &&
+           2u * (uint64_t)b->w <= 3u * (uint64_t)a->w;
+}
+
+/* The target size range of entry e with s's size in it. */
+static void size_seen(O2nPassEnt *e, const O2nPassShape *s)
+{
+    if (s->cs) {
+        return;
+    }
+    if (!e->sz_max_w) {
+        e->sz_min_w = e->sz_max_w = s->w;
+        e->sz_min_h = e->sz_max_h = s->h;
+        return;
+    }
+    if ((uint64_t)s->w * s->h < (uint64_t)e->sz_min_w * e->sz_min_h) {
+        e->sz_min_w = s->w;
+        e->sz_min_h = s->h;
+    }
+    if ((uint64_t)s->w * s->h > (uint64_t)e->sz_max_w * e->sz_max_h) {
+        e->sz_max_w = s->w;
+        e->sz_max_h = s->h;
+    }
+}
+
 static void fold(O2nPassEnt *into, const O2nPassEnt *e)
 {
     into->ticks += e->ticks;
@@ -33,10 +67,116 @@ static void fold(O2nPassEnt *into, const O2nPassEnt *e)
     }
 }
 
+/* The smallest and largest viewport of entry e, with w x h (by area). */
+static void vp_range(O2nPassEnt *e, uint32_t w, uint32_t h)
+{
+    uint64_t a = (uint64_t)w * h;
+    if (!e->vp_min_w || a < (uint64_t)e->vp_min_w * e->vp_min_h) {
+        e->vp_min_w = w;
+        e->vp_min_h = h;
+    }
+    if (a > (uint64_t)e->vp_max_w * e->vp_max_h) {
+        e->vp_max_w = w;
+        e->vp_max_h = h;
+    }
+}
+
+/* Two Misra-Gries summaries made one: the counts of both added, less the
+   (O2N_PT_PS + 1)-th largest, and the O2N_PT_PS largest kept. A shader
+   drawn with in more than 1/(O2N_PT_PS + 1) of the draws of both is still
+   listed. */
+static void heavy_merge(uint64_t *keys, uint64_t *n, const uint64_t *keys2, const uint64_t *n2)
+{
+    uint64_t k[2 * O2N_PT_PS], c[2 * O2N_PT_PS];
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < O2N_PT_PS; i++) {
+        if (n[i]) {
+            k[m] = keys[i];
+            c[m++] = n[i];
+        }
+    }
+    for (uint32_t i = 0; i < O2N_PT_PS; i++) {
+        if (!n2[i]) {
+            continue;
+        }
+        uint32_t j = 0;
+        while (j < m && k[j] != keys2[i]) {
+            j++;
+        }
+        if (j < m) {
+            c[j] += n2[i];
+        } else {
+            k[m] = keys2[i];
+            c[m++] = n2[i];
+        }
+    }
+    for (uint32_t i = 1; i < m; i++) { /* largest first */
+        for (uint32_t j = i; j > 0 && c[j] > c[j - 1]; j--) {
+            const uint64_t tk = k[j], tc = c[j];
+            k[j] = k[j - 1];
+            c[j] = c[j - 1];
+            k[j - 1] = tk;
+            c[j - 1] = tc;
+        }
+    }
+    const uint64_t cut = m > O2N_PT_PS ? c[O2N_PT_PS] : 0;
+    memset(keys, 0, O2N_PT_PS * sizeof(*keys));
+    memset(n, 0, O2N_PT_PS * sizeof(*n));
+    uint32_t o = 0;
+    for (uint32_t i = 0; i < m && i < O2N_PT_PS; i++) {
+        if (c[i] > cut) {
+            keys[o] = k[i];
+            n[o++] = c[i] - cut;
+        }
+    }
+}
+
+/* Entry e added to `into`, the same pass at another size: its counts, its
+   sizes and viewports, and the shaders it drew with. */
+static void merge(O2nPassEnt *into, const O2nPassEnt *e)
+{
+    fold(into, e);
+    if (e->sz_max_w) {
+        const O2nPassShape lo = {e->sz_min_w, e->sz_min_h, 0, 0, 0, 0, 0};
+        const O2nPassShape hi = {e->sz_max_w, e->sz_max_h, 0, 0, 0, 0, 0};
+        size_seen(into, &lo);
+        size_seen(into, &hi);
+    }
+    if (e->vp_max_w) {
+        vp_range(into, e->vp_min_w, e->vp_min_h);
+        vp_range(into, e->vp_max_w, e->vp_max_h);
+    }
+    for (uint32_t b = 0; b < O2N_PT_VP_BUCKETS; b++) {
+        into->vp_hist[b] += e->vp_hist[b];
+    }
+    heavy_merge(into->ps_key, into->ps_n, e->ps_key, e->ps_n);
+    heavy_merge(into->vs_key, into->vs_n, e->vs_key, e->vs_n);
+}
+
+/* Of the entries of entry i's pass at other sizes (resized), the one bound
+   last, the closest in width of those; 0 none. */
+static uint32_t sibling(const O2nPassTable *t, uint32_t i)
+{
+    const O2nPassShape *s = &t->e[i].shape;
+    uint32_t best = 0, best_d = 0;
+    for (uint32_t j = O2N_PT_OTHER + 1; j < O2N_PT_SHAPES; j++) {
+        const O2nPassEnt *e = &t->e[j];
+        if (j == i || !e->used || !resized(&e->shape, s)) {
+            continue;
+        }
+        const uint32_t d = e->shape.w > s->w ? e->shape.w - s->w : s->w - e->shape.w;
+        if (!best || e->last > t->e[best].last || (e->last == t->e[best].last && d < best_d)) {
+            best = j;
+            best_d = d;
+        }
+    }
+    return best;
+}
+
 uint32_t o2n_pt_find(O2nPassTable *t, const O2nPassShape *s, uint64_t frame,
                      uint64_t keep_after)
 {
-    uint32_t free_i = 0, old_i = 0;
+    uint32_t free_i = 0, old_i = 0, size_i = 0, size_d = 0, near_i = 0, near_d = 0;
     for (uint32_t i = O2N_PT_OTHER + 1; i < O2N_PT_SHAPES; i++) {
         O2nPassEnt *e = &t->e[i];
         if (!e->used) {
@@ -47,16 +187,49 @@ uint32_t o2n_pt_find(O2nPassTable *t, const O2nPassShape *s, uint64_t frame,
         }
         if (same(&e->shape, s)) {
             e->last = frame;
+            size_seen(e, s);
             return i;
         }
         if (!old_i || e->last < t->e[old_i].last) {
             old_i = i;
         }
+        if (resized(&e->shape, s)) {
+            const uint32_t d = e->shape.w > s->w ? e->shape.w - s->w : s->w - e->shape.w;
+            if (e->last < frame) {
+                if (!size_i || d < size_d) {
+                    size_i = i;
+                    size_d = d;
+                }
+            } else if (!near_i || d < near_d) {
+                near_i = i;
+                near_d = d;
+            }
+        }
+    }
+    if (size_i) {
+        O2nPassEnt *e = &t->e[size_i];
+        e->shape = *s;
+        e->last = frame;
+        size_seen(e, s);
+        return size_i;
     }
     uint32_t i = free_i;
     if (!i && old_i && t->e[old_i].last < keep_after) {
         i = old_i;
-        fold(&t->e[O2N_PT_OTHER], &t->e[i]);
+        /* Its counts so far go to its pass at another size, if there is an
+           entry of it, else to "other". */
+        const uint32_t to = sibling(t, i);
+        if (to) {
+            merge(&t->e[to], &t->e[i]);
+        } else {
+            fold(&t->e[O2N_PT_OTHER], &t->e[i]);
+        }
+    }
+    if (!i && near_i) {
+        /* No room: the same pass at another size, bound in this frame too,
+           takes this size's work as well. */
+        size_seen(&t->e[near_i], s);
+        return near_i;
     }
     if (!i) {
         t->e[O2N_PT_OTHER].last = frame;
@@ -66,6 +239,7 @@ uint32_t o2n_pt_find(O2nPassTable *t, const O2nPassShape *s, uint64_t frame,
     t->e[i].used = true;
     t->e[i].shape = *s;
     t->e[i].last = frame;
+    size_seen(&t->e[i], s);
     return i;
 }
 
@@ -128,15 +302,7 @@ void o2n_pt_draw_vp(O2nPassTable *t, uint32_t i, uint32_t w, uint32_t h)
         return;
     }
     O2nPassEnt *e = &t->e[i];
-    uint64_t a = (uint64_t)w * h;
-    if (!e->vp_min_w || a < (uint64_t)e->vp_min_w * e->vp_min_h) {
-        e->vp_min_w = w;
-        e->vp_min_h = h;
-    }
-    if (a > (uint64_t)e->vp_max_w * e->vp_max_h) {
-        e->vp_max_w = w;
-        e->vp_max_h = h;
-    }
+    vp_range(e, w, h);
     if (e->shape.w) {
         uint64_t tenth = (uint64_t)w * 10u / e->shape.w;
         e->vp_hist[tenth < O2N_PT_VP_BUCKETS - 1u ? tenth : O2N_PT_VP_BUCKETS - 1u]++;
@@ -233,6 +399,25 @@ void o2n_pt_gaps(const uint64_t *ts, const uint8_t *kind, const uint8_t *from, u
     }
 }
 
+uint32_t o2n_pt_merge_sizes(O2nPassTable *t, uint64_t keep_after)
+{
+    uint32_t n = 0;
+    for (uint32_t i = O2N_PT_OTHER + 1; i < O2N_PT_SHAPES; i++) {
+        O2nPassEnt *e = &t->e[i];
+        if (!e->used || e->shape.cs || e->last >= keep_after) {
+            continue;
+        }
+        const uint32_t to = sibling(t, i);
+        if (!to || t->e[to].last <= e->last) {
+            continue;
+        }
+        merge(&t->e[to], e);
+        memset(e, 0, sizeof(*e));
+        n++;
+    }
+    return n;
+}
+
 uint32_t o2n_pt_order(const O2nPassTable *t, uint8_t *order, uint32_t max)
 {
     uint32_t n = 0;
@@ -267,6 +452,9 @@ void o2n_pt_reset(O2nPassTable *t)
         e->clears = e->copies = 0;
         e->vp_min_w = e->vp_min_h = e->vp_max_w = e->vp_max_h = 0;
         memset(e->vp_hist, 0, sizeof(e->vp_hist));
+        /* The range starts again at the size it has now. */
+        e->sz_min_w = e->sz_max_w = e->shape.cs ? 0 : e->shape.w;
+        e->sz_min_h = e->sz_max_h = e->shape.cs ? 0 : e->shape.h;
         memset(e->ps_key, 0, sizeof(e->ps_key));
         memset(e->ps_n, 0, sizeof(e->ps_n));
         memset(e->vs_key, 0, sizeof(e->vs_key));

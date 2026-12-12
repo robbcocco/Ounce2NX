@@ -489,10 +489,19 @@ void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
     cfg->option_count = keep;
 }
 
-/* With a present gate: the largest k whose rate is a choice. */
+/* A game whose frames are shown for whole refreshes each: with a present
+   gate, or with frame steps alone. */
+static bool by_refresh(const O2nGameInfo *gi)
+{
+    return gi && (gi->has_present_gate || gi->has_frame_steps);
+}
+
+/* For such a game: the largest k whose rate is a choice (the gate's most,
+   or without a gate the most steps). */
 static uint32_t gate_k_top(const O2nGameInfo *gi)
 {
-    uint32_t k = o2n_pgate_k_max(gi->present_gate_kmax);
+    uint32_t k = o2n_pgate_k_max(gi->has_present_gate ? gi->present_gate_kmax
+                                                      : gi->frame_steps_kmax);
     while (k > 1 && 60u / k < O2N_FPS_LIMIT_MIN) {
         k--;
     }
@@ -501,7 +510,7 @@ static uint32_t gate_k_top(const O2nGameInfo *gi)
 
 uint32_t o2n_fps_choice_count(const O2nGameInfo *gi)
 {
-    if (gi && gi->has_present_gate) {
+    if (by_refresh(gi)) {
         return gate_k_top(gi) + 1;
     }
     return O2N_FPS_LIMIT_MAX - O2N_FPS_LIMIT_MIN + 2;
@@ -512,7 +521,7 @@ uint32_t o2n_fps_choice_value(const O2nGameInfo *gi, uint32_t index)
     if (!index || index >= o2n_fps_choice_count(gi)) {
         return 0;
     }
-    if (gi && gi->has_present_gate) {
+    if (by_refresh(gi)) {
         return 60u / (gate_k_top(gi) + 1u - index); /* slowest first */
     }
     return O2N_FPS_LIMIT_MIN + index - 1;
@@ -523,7 +532,7 @@ uint32_t o2n_fps_choice_index(const O2nGameInfo *gi, uint32_t fps_limit)
     if (fps_limit < O2N_FPS_LIMIT_MIN || fps_limit > O2N_FPS_LIMIT_MAX) {
         return 0;
     }
-    if (gi && gi->has_present_gate) {
+    if (by_refresh(gi)) {
         uint32_t top = gate_k_top(gi);
         uint32_t k = o2n_pgate_k_min(fps_limit, top);
         return top + 1u - k;

@@ -32,6 +32,12 @@ fi
 if [ ! -x "$DEVKITPRO/tools/bin/uam" ]; then
     fail "uam not found under $DEVKITPRO/tools/bin (install the devkitPro package uam)"
 fi
+# The settings app's graphics (borealis's deko3d renderer) include glm from
+# devkitPro's portlibs: a glm installed for the host (apt, pacman) does not
+# reach the Switch compiler.
+if [ ! -f "$DEVKITPRO/portlibs/switch/include/glm/vec2.hpp" ]; then
+    fail "glm not found under $DEVKITPRO/portlibs/switch (install the devkitPro package switch-glm)"
+fi
 echo "  devkitA64: $("$DEVKITPRO/devkitA64/bin/aarch64-none-elf-gcc" -dumpversion)"
 echo "  libnx:     $DEVKITPRO/libnx"
 

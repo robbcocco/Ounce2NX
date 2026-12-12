@@ -137,7 +137,7 @@ that stopped can be run again.
 
 | Command | What it does |
 |---|---|
-| `push-game <profile>` | the game's code, settings file, shader pack, movie pack and title |
+| `push-game <profile>` | the game's code, `game.ini`, shader pack, movie pack and title |
 | `push-romfs <profile>` | the game's data (only what differs) |
 | `push-nsp <profile>` | the title only |
 | `push-pack <profile>` | the shader pack only (with its fix pack; unchanged files are skipped) |
@@ -159,7 +159,7 @@ let the tools copy to it. In the desktop app choose **SD card folder** on
 the **Console** page; on the command line put `--via <card folder>` before each
 `sdftp.py` command.
 
-To copy every file yourself, first write the game's settings file (needs no
+To copy every file yourself, first write the game's `game.ini` (needs no
 console):
 
 ```bash
@@ -214,6 +214,10 @@ Start **Ounce2NX** from the homebrew menu. It lists the games; each has
 **Details**. A change applies at the game's next start. It does not start
 games: each game starts from the home screen.
 
+**Game options** holds each game's own rows, such as **Texture detail**
+(how sharp textures are, lower leaves more memory free) and the sizes of
+its shadow maps.
+
 **System** shows the last run's result and **HOME menu icons**: after a new
 icon or name, press **Check icons**, empty the cache and restart the
 console. **Delete logs** deletes the logs of every game.
@@ -239,7 +243,7 @@ The settings are saved per game in
 | `fps_limit` | `off`, `20` to `60` | the highest frame rate (default 30) |
 | `dynamic` | `off`, `on` | lower the resolution when the game cannot hold the limit |
 | `dynamic_floor` | a size below `render` | how far dynamic resolution may go |
-| `texture_size` | `full`, `2048`, `1024`, `512` | the largest texture size; smaller saves memory |
+| `texture_size` | `full`, `2048`, `1024`, `512`, `256`, `128` | the largest texture size; smaller saves memory |
 | `option` | `<name> on` or `<name> off` | one of the game's options |
 | `overlay` | `off`, `on` | a status strip at the bottom of the screen |
 | `video_capture` | `off`, `on` | allow video recording (sets 96 MiB aside) |

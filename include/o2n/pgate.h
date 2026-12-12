@@ -100,6 +100,10 @@ uint32_t o2n_pgate_k_min(uint32_t fps_limit, uint32_t k_max);
 /* One frame begins: true when it is shown (it ends a group of k). own: the
    game's own choice for the frame (see above). */
 bool o2n_pgate_frame(O2nPgateFrames *f, uint32_t k, bool own);
+/* A frame was shown that the gate did not count (the one after a frame of
+   several steps, see frame steps below): the next group starts with the
+   frame after it. */
+void o2n_pgate_restart(O2nPgateFrames *f);
 
 void o2n_pgate_ctl_init(O2nPgateCtl *c, uint32_t fps_limit, uint32_t k_max);
 /* One shown frame's timing: group = the frames it ended, took_us = the time
@@ -114,6 +118,57 @@ uint32_t o2n_pgate_ctl_note(O2nPgateCtl *c, uint32_t group, uint64_t took_us, ui
    game's own steps in the frames not shown count as spare time. */
 uint32_t o2n_pgate_ctl_note_fewer(O2nPgateCtl *c, uint32_t group, uint64_t took_us,
                                   uint64_t need_us, uint64_t fewer_us);
+
+/*
+ * Frame steps: the other way to keep a game with a fixed step per frame at
+ * full speed with fewer frames a second. Every frame is shown and the game
+ * runs its step k times in it: the profile's own code does that, and
+ * `frame_steps` (o2n/config.h) hooks an instruction that runs once at the
+ * start of each such frame; the runtime writes k into its register. No
+ * frame is made that is not shown.
+ *
+ * k is the frame's length in refreshes: the time since the frame before
+ * began, rounded to whole refreshes, the rest carried on to the next frame.
+ * It is at least what fps_limit asks for (60 / fps_limit, rounded up: the
+ * runtime holds the present of each such frame for that many refreshes)
+ * and at most the line's max. So the game's speed stays when the frame rate
+ * falls: a frame that took three refreshes is followed by one of three
+ * steps. A frame that began more than O2N_STEPS_GAP_US after the one before
+ * (a load, a pause, other screens in between) starts again at the least.
+ *
+ * A game may use both: the present gate where its code cannot take several
+ * steps (its menus), frame steps where it can. Frames of several steps are
+ * all shown: the gate shows the frame that begins after one, whatever k,
+ * and its count of frames starts again (o2n_pgate_restart). The other way
+ * round, the hook gives 0 for a frame the gate began as not shown, and the
+ * profile's code leaves that frame to the gate (one step).
+ *
+ * The profile's code can ask two more things at the same instruction, with
+ * bits 32 and up of the register set before it runs (they are clear at a
+ * plain hook on a game's own 32-bit value):
+ *  - O2N_STEPS_ASK_NOW: the steps of the frame in progress, 0 when it is not
+ *    a frame of several steps. From any thread. The cave has no memory of
+ *    its own, so code elsewhere in the frame asks here;
+ *  - O2N_STEPS_ASK_ONE: a frame of one step begins (a menu's, in a game
+ *    that takes several steps only in play). The answer is 0, the frame in
+ *    progress has no steps, and the next frame of several steps starts
+ *    again at the least.
+ *
+ * Pure logic, on the hook's thread. Host-tested.
+ */
+#define O2N_STEPS_GAP_US (8u * O2N_PGATE_FRAME_US)
+#define O2N_STEPS_ASK_NOW 1u /* the register >> 32 */
+#define O2N_STEPS_ASK_ONE 2u
+typedef struct {
+    uint32_t k_min, k_max;
+    int32_t carry_us; /* time not yet in steps (below 0: steps ahead of the time) */
+    uint64_t frames, steps, gaps;
+    uint64_t by_k[O2N_PGATE_KMAX + 1];
+} O2nSteps;
+void o2n_steps_init(O2nSteps *s, uint32_t fps_limit, uint32_t k_max);
+/* A frame begins, took_us after the one before (0: the first, or the first
+   after frames that were not of this kind). Returns its steps. */
+uint32_t o2n_steps_next(O2nSteps *s, uint64_t took_us);
 
 /* The scene GPU time's hold (game.ini scene_gpu_time, o2n/gfx.h): the game's
    resolution controller as the line describes it. A figure over over counts

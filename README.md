@@ -25,7 +25,7 @@ Other games are untested.
   card reader
 - ffmpeg, if you want to re-encode a game's movies
 
-## Getting started
+## Getting started on Linux
 
 1. Download `Ounce2NX-x86_64.AppImage` from [Releases](../../releases) and
    start it:
@@ -55,6 +55,8 @@ Run the AppImage in WSL2 with Ubuntu.
 
 - The window needs the OpenGL drivers:
   `sudo apt install libgl1-mesa-dri`
+- File dialogs need zenity: `sudo apt install zenity`. Without it, you type
+  the path. A Windows path like `D:\switch\prod.keys` works too.
 - Movie re-encoding needs ffmpeg: `sudo apt install ffmpeg`
 - WSL2 gets half of your PC's memory. If a shader pack build runs out of
   memory, give WSL2 more in WSL Settings and restart it with

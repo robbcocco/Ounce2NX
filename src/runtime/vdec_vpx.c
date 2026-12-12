@@ -186,18 +186,19 @@ static void report(VdDec *d, uint32_t k, const char *when)
     o2n_spin_lock(&g_vd.lk);
     size_t fb = frames_in_use(&nf);
     o2n_spin_unlock(&g_vd.lk);
-    O2N_INFO("vdec: %s decoder %u%s: %lu packets: libvpx %lu.%02lu ms a packet (longest %lu "
-             "ms), to NV12 %lu.%02lu ms; %lu without a picture; %u frame buffers (%lu MiB), %u "
-             "pictures (%lu MiB); the game has read out %u pictures (%u of them black: no "
-             "picture to read); properties asked for before the picture %u times",
-             k_codec[d->codec], d->key & 0xff, when, (unsigned long)d->dec_n,
-             (unsigned long)(d->dec_ns / n / 1000000), (unsigned long)(d->dec_ns / n / 10000 % 100),
-             (unsigned long)(d->dec_max / 1000000), (unsigned long)(d->cvt_ns / n / 1000000),
-             (unsigned long)(d->cvt_ns / n / 10000 % 100), (unsigned long)d->nopic,
-             o2n_vpx_fb_count(&g_fbs[k]), (unsigned long)(g_fbs[k].bytes >> 20), nf,
-             (unsigned long)(fb >> 20), __atomic_load_n(&g_vd.reads, __ATOMIC_RELAXED),
-             __atomic_load_n(&g_vd.reads_black, __ATOMIC_RELAXED),
-             __atomic_load_n(&d->props_early, __ATOMIC_RELAXED));
+    O2N_INFO_LONG("vdec: %s decoder %u%s: %lu packets: libvpx %lu.%02lu ms a packet (longest "
+                  "%lu ms), to NV12 %lu.%02lu ms; %lu without a picture; %u frame buffers (%lu "
+                  "MiB), %u pictures (%lu MiB); the game has read out %u pictures (%u of them "
+                  "black: no picture to read); properties asked for before the picture %u times",
+                  k_codec[d->codec], d->key & 0xff, when, (unsigned long)d->dec_n,
+                  (unsigned long)(d->dec_ns / n / 1000000),
+                  (unsigned long)(d->dec_ns / n / 10000 % 100),
+                  (unsigned long)(d->dec_max / 1000000), (unsigned long)(d->cvt_ns / n / 1000000),
+                  (unsigned long)(d->cvt_ns / n / 10000 % 100), (unsigned long)d->nopic,
+                  o2n_vpx_fb_count(&g_fbs[k]), (unsigned long)(g_fbs[k].bytes >> 20), nf,
+                  (unsigned long)(fb >> 20), __atomic_load_n(&g_vd.reads, __ATOMIC_RELAXED),
+                  __atomic_load_n(&g_vd.reads_black, __ATOMIC_RELAXED),
+                  __atomic_load_n(&d->props_early, __ATOMIC_RELAXED));
 }
 
 /* One packet through the codec; its picture (the last the packet gave) to

@@ -294,10 +294,51 @@ def where_local(path):
 OUTPUT_ENV = "O2N_OUTPUT"
 
 
+def in_wsl():
+    """Whether this runs in WSL (Linux on Windows)."""
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        with open("/proc/sys/kernel/osrelease") as f:
+            return "microsoft" in f.read().lower()
+    except OSError:
+        return False
+
+
+WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
+WSL_SHARE_RE = re.compile(r"^[\\/]{2}wsl(?:\$|\.localhost)[\\/][^\\/]+(?:[\\/](.*))?$", re.I)
+
+
+def user_path(text, wsl=None):
+    """A path as a person typed or pasted it, made usable: spaces and one
+    pair of quotes around it dropped (Windows' "Copy as path" adds them), ~
+    expanded, and in WSL a Windows path turned into its Linux one
+    (C:\\Games\\prod.keys -> /mnt/c/Games/prod.keys,
+    \\\\wsl.localhost\\Ubuntu\\srv\\dumps -> /srv/dumps). "" stays "". wsl: None
+    to look (in_wsl)."""
+    p = (text or "").strip()
+    if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'":
+        p = p[1:-1].strip()
+    if not p:
+        return ""
+    if wsl is None:
+        wsl = os.name != "nt" and in_wsl()
+    if wsl:
+        m = WIN_DRIVE_RE.match(p)
+        if m:
+            rest = (m.group(2) or "").replace("\\", "/").strip("/")
+            return "/mnt/%s/%s" % (m.group(1).lower(), rest) if rest else \
+                "/mnt/%s" % m.group(1).lower()
+        m = WSL_SHARE_RE.match(p)
+        if m:
+            return "/" + (m.group(1) or "").replace("\\", "/").strip("/")
+    return os.path.expanduser(p)
+
+
 def output_root():
     """The chosen output folder, or None."""
-    o = os.environ.get(OUTPUT_ENV, "").strip()
-    return os.path.abspath(os.path.expanduser(o)) if o else None
+    o = user_path(os.environ.get(OUTPUT_ENV, ""))
+    return os.path.abspath(o) if o else None
 
 
 def title_name(name, folder):

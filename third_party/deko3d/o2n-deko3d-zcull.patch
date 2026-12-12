@@ -1,6 +1,13 @@
 --- a/source/maxwell/gpu_3d_zcull.cpp
 +++ b/source/maxwell/gpu_3d_zcull.cpp
-@@ -24,4 +24,10 @@
+@@ -1,5 +1,6 @@
+ #include "../dk_device.h"
+ #include "image_formats.h"
++#include "../cmdbuf_writer.h"
+ 
+ using namespace dk::detail;
+ using namespace maxwell;
+@@ -24,4 +25,35 @@
  	out.layerSize = (out.width * out.height + zcullInfo.pixel_squares_by_aliquots - 1) / zcullInfo.pixel_squares_by_aliquots;
  	out.imageSize = out.layerSize * out.depth;
  	out.totalSize = zcullInfo.region_header_size + out.imageSize * zcullInfo.region_byte_multiplier + zcullInfo.subregion_header_size;
@@ -10,4 +17,29 @@
 +	// error. Switch 1 NVN writes the low 16 bits of the layer size (its
 +	// image size goes in shifted left by 16, as here).
 +	out.layerSize &= 0xFFFF;
++}
++
++// Ounce2NX: the 3D engine's render condition (methods 0x554..0x556: Mesa's
++// NVC0_3D_COND_ADDRESS_HIGH, _LOW and COND_MODE). Mode 1 draws always, 3
++// draws while the 64-bit values at addr and addr + 16 are equal, 4 while
++// they differ. deko3d has none; NVN's SetRenderEnableConditional is this.
++extern "C" void o2nCmdBufSetRenderCondition(DkCmdBuf obj, DkGpuAddr addr, uint32_t mode)
++{
++	CmdBufWriter w{obj};
++	w.reserve(4);
++	w << MakeIncreasingCmd(Subchannel3D, 0x554, uint32_t(addr >> 32), uint32_t(addr), mode);
++}
++
++// Ounce2NX: one 3D engine method and its value, as they are. deko3d has no
++// call for the ones the GPU bench (src/runtime/nvn_bench.c) writes: 0x573
++// (NVIDIA's SET_RT_LAYER: with bit 16 set the shaders' layer output picks
++// the layer of a layered target, which is how deko3d sets up every queue;
++// with bit 16 clear bits 0..15 are the layer) and 0x47c
++// (SET_OFFSET_RENDER_TARGET_INDEX: the viewport index is added to the layer;
++// deko3d writes it only from a geometry shader's header).
++extern "C" void o2nCmdBufSetMethod3D(DkCmdBuf obj, uint32_t method, uint32_t value)
++{
++	CmdBufWriter w{obj};
++	w.reserve(2);
++	w << MakeIncreasingCmd(Subchannel3D, uint16_t(method), value);
  }

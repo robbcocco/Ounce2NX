@@ -17,6 +17,7 @@
 #include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/giveback.h"
+#include "o2n/lockspin.h"
 #include "o2n/util.h"
 
 #define RC_NOT_IMPLEMENTED 0x4201u /* kernel NotImplemented */
@@ -42,6 +43,8 @@ static bool g_yield_told;
 O2nGateConfig g_o2n_gate;
 O2nStopInfo g_o2n_stop;
 O2nGateStats g_o2n_gate_stats;
+uint32_t g_o2n_lock_spin_mode;
+bool g_o2n_lock_spin_on;
 uint64_t g_o2n_frame_tls;
 O2nFrameWaits g_o2n_frame_waits;
 uint64_t g_o2n_hid_shmem;
@@ -1099,6 +1102,44 @@ bool o2n_gate_inflight(O2nGateRangeFn fn, void *ctx)
     return w.ok;
 }
 
+static uint64_t gate_tick(void)
+{
+    return armGetSystemTick();
+}
+
+/* game.ini lock_spin: svcArbitrateLock(owner, addr, tag) in r. True when the
+   lock word stopped reading owner | wait bit within O2N_LOCK_SPIN_NS; then
+   the call is answered with success, as the kernel answers it when it finds
+   the word changed, and the SDK's lock loop tries again (o2n/lockspin.h).
+   The game's SDK has just written the word, so it is mapped and readable. */
+static bool lock_spin(uint64_t *r)
+{
+    uint64_t addr = r[1];
+    if (addr & 3) {
+        return false; /* the kernel answers a word that is not aligned */
+    }
+    static uint64_t limit;
+    if (!limit) {
+        limit = armNsToTicks(O2N_LOCK_SPIN_NS);
+    }
+    uint64_t spent = 0;
+    uint32_t seen = 0;
+    bool changed = o2n_lock_spin((const volatile uint32_t *)(uintptr_t)addr,
+                                 (uint32_t)r[0] | O2N_LOCK_WAIT_BIT, limit, gate_tick, &spent,
+                                 &seen);
+    __atomic_fetch_add(&g_o2n_gate_stats.lock_spins, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_o2n_gate_stats.lock_spin_ticks, spent, __ATOMIC_RELAXED);
+    if (changed) {
+        /* Freed (0), or another owner: the kernel handed the lock to a
+           thread that waits there, or a thread took it in between. */
+        __atomic_fetch_add(seen ? &g_o2n_gate_stats.lock_spin_moved
+                                : &g_o2n_gate_stats.lock_spin_freed,
+                           1, __ATOMIC_RELAXED);
+        r[0] = 0;
+    }
+    return changed;
+}
+
 /* An SVC failed with a memory result while an argument points at an unmapped
    heap chunk: a row is missing above. Logged once per SVC. */
 static void lazy_check(uint32_t n, const uint64_t *in, const uint64_t *out)
@@ -1650,6 +1691,13 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         o2n_ipc_forget((uint32_t)r[0]);
         forget_thread((uint32_t)r[0]);
         o2n_svc_invoke(r, 0x16);
+        break;
+    case 0x1A: /* ArbitrateLock(owner, addr, tag) */
+        if (__atomic_load_n(&g_o2n_lock_spin_on, __ATOMIC_RELAXED) && lock_spin(r)) {
+            note = "(the lock was freed while the gate checked it)";
+            break;
+        }
+        o2n_svc_invoke(r, 0x1A);
         break;
     case 0x1E: /* GetSystemTick */
         o2n_svc_invoke(r, 0x1E);

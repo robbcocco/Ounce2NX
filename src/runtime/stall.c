@@ -737,6 +737,100 @@ static uint32_t g_prof_seen[PROF_THREADS]; /* the period of the slot's last samp
 static uint64_t g_prof_cpu0[PROF_THREADS], g_prof_tick0[PROF_THREADS];
 static uint64_t g_prof_cpu[PROF_THREADS], g_prof_wall[PROF_THREADS];
 
+/* Where the samples of a profile were, all its threads together, so that a
+   freeze says how much of it was waits and gate work and how much the
+   game's own: at an SVC (by number; blocked in the kernel, running in it, or
+   woken and not yet back on a core), in the call gate (a runtime pc with the
+   trampoline's return in its frame chain), elsewhere in the runtime (the
+   NVN recorder and the like, called by the game), in the SDK, in the game
+   (its modules and the profile's patch code), or elsewhere. On the
+   console, Mario Tennis's 270 ms freezes in a match showed the
+   threads that record commands in ArbitrateLock 18-43% of their samples,
+   but the ten lines of each thread could not say how the rest split. */
+enum { PCAT_SVC, PCAT_GATE, PCAT_RUNTIME, PCAT_SDK, PCAT_GAME, PCAT_OTHER, PCAT_N };
+static uint32_t g_prof_cat[PCAT_N];
+static uint32_t g_prof_svc_n[0x80];
+
+static void prof_cat(uint64_t pc, const uint64_t *ret, uint32_t nret)
+{
+    uint64_t tab = (uint64_t)(uintptr_t)o2n_svc_table;
+    if (pc >= tab && pc < tab + O2N_SVC_TABLE_BYTES) {
+        g_prof_cat[PCAT_SVC]++;
+        g_prof_svc_n[(pc - tab) / 8u]++;
+        return;
+    }
+    if (pc >= g_o2n_self_start && pc < g_o2n_self_end) {
+        uint64_t back = (uint64_t)(uintptr_t)o2n_svc_trampoline_ret;
+        for (uint32_t i = 0; i < nret; i++) {
+            if (ret[i] == back) {
+                g_prof_cat[PCAT_GATE]++;
+                return;
+            }
+        }
+        g_prof_cat[PCAT_RUNTIME]++;
+        return;
+    }
+    for (uint32_t k = 0; k < g_o2n_gate.module_count; k++) {
+        const O2nGateModule *m = &g_o2n_gate.modules[k];
+        if (pc >= m->start && pc < m->end) {
+            g_prof_cat[strncmp(m->name, "sdk", 3) == 0 ? PCAT_SDK : PCAT_GAME]++;
+            return;
+        }
+    }
+    for (uint32_t k = 0; k < g_o2n_gate.hidden_count; k++) {
+        const O2nGateModule *m = &g_o2n_gate.hidden[k];
+        if (pc >= m->start && pc < m->end) {
+            g_prof_cat[PCAT_GAME]++;
+            return;
+        }
+    }
+    g_prof_cat[(pc >= g_o2n_gate.cave_start && pc < g_o2n_gate.cave_end) ? PCAT_GAME
+                                                                          : PCAT_OTHER]++;
+}
+
+/* The line of where all samples of the profile were (g_prof_cat). */
+static void prof_cat_line(void)
+{
+    uint32_t all = 0;
+    for (uint32_t i = 0; i < PCAT_N; i++) {
+        all += g_prof_cat[i];
+    }
+    if (!all) {
+        return;
+    }
+    /* The four SVCs with the most samples. */
+    char svcs[160];
+    size_t len = 0;
+    svcs[0] = 0;
+    bool taken[0x80] = {false};
+    for (uint32_t shown = 0; shown < 4; shown++) {
+        uint32_t best = 0x80;
+        for (uint32_t n = 0; n < 0x80; n++) {
+            if (!taken[n] && g_prof_svc_n[n] &&
+                (best == 0x80 || g_prof_svc_n[n] > g_prof_svc_n[best])) {
+                best = n;
+            }
+        }
+        if (best == 0x80) {
+            break;
+        }
+        taken[best] = true;
+        len += (size_t)o2n_snprintf(svcs + len, sizeof(svcs) - len, "%s%s %u%%", len ? ", " : "",
+                                    o2n_gate_svc_name(best),
+                                    (unsigned)((uint64_t)g_prof_svc_n[best] * 100u / all));
+        if (len >= sizeof(svcs) - 1) {
+            break;
+        }
+    }
+#define PCT(i) (unsigned)((uint64_t)g_prof_cat[i] * 100u / all)
+    O2N_INFO("stall: freeze profile %u, all %u samples of its threads: at an SVC %u%% (%s), in "
+             "the call gate %u%%, elsewhere in the runtime %u%% (the NVN recorder and the like), "
+             "in the SDK %u%%, in the game %u%%, elsewhere %u%%",
+             g_prof_freezes, all, PCT(PCAT_SVC), svcs[0] ? svcs : "none", PCT(PCAT_GATE),
+             PCT(PCAT_RUNTIME), PCT(PCAT_SDK), PCT(PCAT_GAME), PCT(PCAT_OTHER));
+#undef PCT
+}
+
 static void prof_add(uint8_t t, uint8_t kind, uint64_t addr)
 {
     uint64_t h = ((addr >> 2) ^ ((uint64_t)t << 56) ^ ((uint64_t)kind << 59)) *
@@ -852,6 +946,7 @@ static void prof_sample(uint32_t t)
         return;
     }
     g_prof_samples[t]++;
+    prof_cat(pc, ret, nret);
     prof_add((uint8_t)t, 0, pc & ~63ull);
     prof_add((uint8_t)t, PROF_EXACT, pc);
     for (uint32_t i = 0; i < nret; i++) {
@@ -874,6 +969,8 @@ static void prof_start(uint32_t frame, uint64_t ms)
         memset(g_prof_samples, 0, sizeof(g_prof_samples));
         memset(g_prof_cpu, 0, sizeof(g_prof_cpu));
         memset(g_prof_wall, 0, sizeof(g_prof_wall));
+        memset(g_prof_cat, 0, sizeof(g_prof_cat));
+        memset(g_prof_svc_n, 0, sizeof(g_prof_svc_n));
         g_prof_nthreads = g_prof_lost = g_prof_failed = 0;
         g_prof_ticks = 0;
         g_prof_ms = 0;
@@ -950,6 +1047,7 @@ static void prof_report(uint32_t frame)
     uint64_t ms = g_prof_ms;
     /* Most counted first; the table is reused for the next freeze. */
     qsort(g_prof, PROF_SLOTS, sizeof(g_prof[0]), prof_cmp);
+    prof_cat_line();
     for (uint32_t t = 0; t < g_prof_nthreads; t++) {
         uint32_t total = g_prof_samples[t];
         if (!total) {
@@ -1015,9 +1113,11 @@ static void prof_tick(void)
    of the pc, its 64-byte block, the exact pc, lr and frames), with a
    profile of each every PLAY_FRAMES presented frames. A sample at an SVC
    instruction (a wait or another kernel call) counts by SVC number and,
-   apart from the others, by its lr and first two frames (which wait or
-   call it was: one run had the service thread at SVC 0x18 in
-   half of its samples and at 0x21, IPC, in 8%).
+   apart from the others, by its lr and first five frames (which wait or
+   call it was, and who made it: one run had the service thread at SVC 0x18
+   in half of its samples and at 0x21, IPC, in 8%; another needed the frames
+   past the second to tell the service thread's waits for the game's fences
+   from those for a screen image).
    For where the frame time goes when no core is full: one title's run
    had the service thread 14.5 ms a frame in its submit work
    and the GPU waiting 2.9 ms a frame for the replay, and no log line said
@@ -1030,11 +1130,12 @@ static void prof_tick(void)
    names them). */
 #define PLAY_BUSY 4u                  /* other game threads, busiest first */
 #define PLAY_THREADS (2u + PLAY_BUSY) /* 0: service, 1: presenting, 2..: busy */
-#define PLAY_SLOTS 8192u              /* a power of two */
+#define PLAY_SLOTS 16384u             /* a power of two; 8192 lost 2487 in a window */
 #define PLAY_MODS 6u                  /* modules counted by name per thread */
 #define PLAY_FRAMES 600u
 #define PLAY_REGION (PROF_EXACT + 1u)
-#define PLAY_SVC_RET (PLAY_REGION + 1u) /* + depth: lr, frame 1, frame 2 of SVC samples */
+#define PLAY_SVC_RET (PLAY_REGION + 1u) /* + depth: lr and 5 frames of SVC samples */
+_Static_assert(PLAY_SVC_RET + PROF_DEPTH <= 32u, "play_add keeps 5 bits of the kind");
 #define PLAY_SVCS 0x80u
 static ProfSlot g_play[PLAY_SLOTS];
 static uint32_t g_play_samples[PLAY_THREADS], g_play_at_svc[PLAY_THREADS];
@@ -1138,7 +1239,7 @@ static void play_sample(uint8_t t, Handle h)
         uint32_t n = (word >> 5) & 0xFFFF;
         g_play_at_svc[t]++;
         g_play_svc[t][n < PLAY_SVCS ? n : 0]++;
-        for (uint32_t i = 0; i < nret && i < 3; i++) {
+        for (uint32_t i = 0; i < nret; i++) {
             if (ret[i]) {
                 play_add(t, (uint8_t)(PLAY_SVC_RET + i), ret[i]);
             }
@@ -1297,6 +1398,9 @@ static void play_report(uint32_t from, uint32_t to)
         prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET, 0, 8, total, "at an SVC, lr");
         prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET + 1, 0, 8, total, "at an SVC, frame 1");
         prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET + 2, 0, 8, total, "at an SVC, frame 2");
+        prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET + 3, 0, 8, total, "at an SVC, frame 3");
+        prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET + 4, 0, 8, total, "at an SVC, frame 4");
+        prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET + 5, 0, 8, total, "at an SVC, frame 5");
     }
     play_file(from, to);
     o2n_logfile_pump();
