@@ -31,9 +31,10 @@
  *    are retried like the lazy heap's repeats;
  *  - a translation fault in a chunk marked swapped (o2n/swap.h) asks the
  *    swap thread to read it back (swap_fault, swap_bell, svcSignalToAddress)
- *    and sleeps in steps of 200 us until the chunk is marked mapped (then
- *    resumes) or is no longer swapped (then maps a fresh one as below); after
- *    30 s it goes to the crash path. The swap thread never faults on game
+ *    and waits on swap_done (svcWaitForAddress, 1 ms at a time, asking again
+ *    after each timeout) until the chunk is marked mapped (then resumes) or is
+ *    no longer swapped (then maps a fresh one as below); after 30 s it goes to
+ *    the crash path. The swap thread never faults on game
  *    memory, so waiting here, in the one user exception slot, is safe;
  *  - a data abort at o2n_safe_all_zero's load resumes at its fix-up, which
  *    returns -1 (diagnostics read memory the game owns: a buffer in an IPC
@@ -78,8 +79,9 @@
 #define C_SWAPPED    0x870
 #define C_SWAP_FAULT 0x878
 #define C_SWAP_BELL  0x880
+#define C_SWAP_DONE  0x884
 #define C_CLEAN      0x888
-#define SWAP_STEP_NS 200000          /* 200 us */
+#define SWAP_WAIT_NS 1000000         /* 1 ms max wait per WaitForAddress */
 #define OOM_TRIES    400             /* O2N_COMMIT_OOM_TRIES */
 #define RC_NOMEM     0xd001          /* O2N_COMMIT_RC_NOMEM; RC_LIMIT is 0x10801 */
 #define REPEAT_FAST  8               /* resumed at once */
@@ -106,6 +108,24 @@
     add     x6, x6, #1
     stxr    w7, x6, [\addr]
     cbnz    w7, 1b
+    .endm
+
+    /* Wake the swap thread on OOM if swap is active. Expects x4 = &g_o2n_commit.
+       Clobbers x0..x3, w6, w7, x8..x17 (caller already saved them before SleepThread). */
+    .macro ring_swap_bell
+    ldr     x6, [x4, #C_SWAPPED]
+    cbz     x6, .Lring_done_\@
+    add     x0, x4, #C_SWAP_BELL
+.Lring_loop_\@:
+    ldaxr   w6, [x0]
+    add     w6, w6, #1
+    stlxr   w7, w6, [x0]
+    cbnz    w7, .Lring_loop_\@
+    mov     w1, #0                  /* SignalType_Signal */
+    mov     w2, #0
+    mov     w3, #1                  /* the swap thread */
+    svc     #0x35                   /* SignalToAddress: clears x8..x17 */
+.Lring_done_\@:
     .endm
 
     .section .text.o2n_commit_entry, "ax", %progbits
@@ -285,6 +305,7 @@ __wrap___libnx_exception_entry:
     str     w6, [x4, #C_OOM_WANT]
     add     x5, x4, #C_OOM_WAITS
     atomic_inc x5
+    ring_swap_bell
     movz    x0, #0x4b40
     movk    x0, #0x4c, lsl #16      /* 5000000 ns */
     svc     #0x0B                   /* SleepThread: clears x8..x17 */
@@ -365,21 +386,25 @@ __wrap___libnx_exception_entry:
     stp     x15, x16, [sp, #0x40]
     stp     x17, x8, [sp, #0x50]
     str     xzr, [sp, #0x60]
-51: add     x5, x8, #1
-    str     x5, [x4, #C_SWAP_FAULT]
+51: ldr     x6, [sp, #0x08]         /* exception frame */
+    ldr     w6, [x6, #F_ESR]
+    ubfx    x6, x6, #6, #1          /* ESR.WnR: 1 if write fault */
+    add     x5, x8, #1
+    orr     x5, x5, x6, lsl #63     /* bit 63: O2N_COMMIT_SWAP_WRITE */
+    add     x6, x4, #C_SWAP_FAULT
+    stlr    x5, [x6]
     add     x0, x4, #C_SWAP_BELL
-52: ldxr    w6, [x0]
+52: ldaxr   w6, [x0]
     add     w6, w6, #1
-    stxr    w7, w6, [x0]
+    stlxr   w7, w6, [x0]
     cbnz    w7, 52b
     mov     w1, #0                  /* SignalType_Signal */
     mov     w2, #0
     mov     w3, #1                  /* the swap thread */
     svc     #0x35                   /* SignalToAddress: clears x8..x17 */
-53: movz    x0, #(SWAP_STEP_NS & 0xffff)
-    movk    x0, #(SWAP_STEP_NS >> 16), lsl #16
-    svc     #0x0B                   /* SleepThread */
-    load_state x4
+53: load_state x4
+    add     x0, x4, #C_SWAP_DONE
+    ldar    w2, [x0]                /* snapshot swap_done before checking bitmap/swapped */
     ldr     x8, [sp, #0x58]
     lsr     x6, x8, #6
     ldr     x5, [x4, #C_BITMAP]
@@ -391,14 +416,21 @@ __wrap___libnx_exception_entry:
     lsr     x5, x5, x8
     tbz     x5, #0, 56f             /* no longer swapped (a zero fill): map a fresh one */
     ldr     x6, [sp, #0x60]
-    add     x6, x6, #1
-    str     x6, [sp, #0x60]
-    movz    x7, #(150000 & 0xffff)  /* 30 s */
-    movk    x7, #(150000 >> 16), lsl #16
+    movz    x7, #(30000 & 0xffff)   /* 30 s at 1 ms per wait */
+    movk    x7, #(30000 >> 16), lsl #16
     cmp     x6, x7
     b.hs    57f
-    tst     x6, #7                  /* ring again every 8 steps: another fault may have taken the slot */
+    add     x6, x6, #1
+    str     x6, [sp, #0x60]
+    mov     w1, #2                  /* ArbitrationType_WaitIfEqual */
+    movz    x3, #(SWAP_WAIT_NS & 0xffff)
+    movk    x3, #(SWAP_WAIT_NS >> 16), lsl #16
+    svc     #0x34                   /* WaitForAddress(&swap_done, WaitIfEqual, w2, 1 ms) */
+    movz    w6, #0xea01             /* KERNELRESULT(TimedOut): re-ring swap_fault */
+    cmp     w0, w6
     b.ne    53b
+    load_state x4
+    ldr     x8, [sp, #0x58]
     b       51b
 55: mov     w6, #0
     b       58f
@@ -518,6 +550,7 @@ __wrap___libnx_exception_entry:
     str     w6, [x4, #C_OOM_WANT]
     add     x5, x4, #C_OOM_WAITS
     atomic_inc x5
+    ring_swap_bell
     movz    x0, #0x4b40
     movk    x0, #0x4c, lsl #16      /* 5000000 ns */
     svc     #0x0B                   /* SleepThread: clears x8..x17 */
@@ -610,6 +643,7 @@ __wrap___libnx_exception_entry:
     str     w6, [x4, #C_OOM_WANT]
     add     x5, x4, #C_OOM_WAITS
     atomic_inc x5
+    ring_swap_bell
     movz    x0, #0x4b40
     movk    x0, #0x4c, lsl #16      /* 5000000 ns */
     svc     #0x0B                   /* SleepThread: clears x8..x17 */
