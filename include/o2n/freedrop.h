@@ -76,6 +76,9 @@ void o2n_park_note(const void *allocator, uint64_t size, uint64_t align, uint64_
 
 #define O2N_PARK_MIN (1ull << 20)
 #define O2N_PARK_N 64u
+/* Return addresses recorded for each noted allocation: deep enough to tell
+   apart sibling pool helpers (e.g. SDL's 0x12 vs 0x22 transfer pools). */
+#define O2N_PARK_SITE_N 6u
 
 /* A noted block's state word: the state (bits 0-3), the GPU blocks the
    service keeps over it (bits 4-11) and a generation (bits 12-31, one more
@@ -93,7 +96,8 @@ enum { O2N_PARK_EMPTY, O2N_PARK_WRITING, O2N_PARK_LIVE, O2N_PARK_PARKED, O2N_PAR
 
 typedef struct {
     uint64_t addr, size, align;
-    uint64_t site[3];
+    uint64_t site[O2N_PARK_SITE_N];
+    uint64_t seq; /* monotonic order in which the block was parked (FIFO reuse) */
     const void *allocator;
     uint32_t word;
 } O2nPark;
@@ -102,6 +106,7 @@ typedef struct {
     O2nPark e[O2N_PARK_N];
     uint32_t cursor;
     uint32_t release;                 /* entries in RELEASE */
+    uint64_t park_seq;                /* stamped into e->seq on park */
     uint64_t parked, taken, released; /* frees parked, blocks handed back, parked blocks freed */
 } O2nParkSet;
 

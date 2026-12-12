@@ -101,6 +101,11 @@ static bool park(uint64_t a)
         while ((w & O2N_PARK_STATE) == O2N_PARK_LIVE &&
                (w & ~(O2N_PARK_STATE | O2N_PARK_KEPT)) == gen) {
             bool kept = (w & O2N_PARK_KEPT) != 0;
+            if (kept) {
+                /* Stamped while still LIVE (this thread owns the block's Free):
+                   o2n_park_take picks the oldest parked entry (FIFO). */
+                e->seq = __atomic_add_fetch(&g_o2n_park.park_seq, 1, __ATOMIC_RELAXED);
+            }
             if (word_cas(e, &w, with_state(w, kept ? O2N_PARK_PARKED : O2N_PARK_EMPTY))) {
                 if (kept) {
                     __atomic_add_fetch(&g_o2n_park.parked, 1, __ATOMIC_RELAXED);
@@ -130,15 +135,17 @@ bool o2n_free_drop(const void *allocator, void *p)
     return false;
 }
 
-/* The call site: the caller's return address and those of the two frames
-   above it, while their frame records lie on this thread's stack (above
-   this frame) and go up it. */
-static void site_of(uint64_t lr, uint64_t fp, uint64_t site[3])
+/* The call site: the caller's return address and those of the frames above
+   it, while their frame records lie on this thread's stack (above this
+   frame) and go up it. */
+static void site_of(uint64_t lr, uint64_t fp, uint64_t site[O2N_PARK_SITE_N])
 {
     uint64_t sp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
     site[0] = lr;
-    site[1] = site[2] = 0;
-    for (int k = 1; k < 3; k++) {
+    for (uint32_t k = 1; k < O2N_PARK_SITE_N; k++) {
+        site[k] = 0;
+    }
+    for (uint32_t k = 1; k < O2N_PARK_SITE_N; k++) {
         if ((fp & 0xf) || fp <= sp || fp - sp > PARK_STACK) {
             break;
         }
@@ -151,29 +158,55 @@ static void site_of(uint64_t lr, uint64_t fp, uint64_t site[3])
     }
 }
 
+static bool site_eq(const uint64_t a[O2N_PARK_SITE_N], const uint64_t b[O2N_PARK_SITE_N])
+{
+    for (uint32_t k = 0; k < O2N_PARK_SITE_N; k++) {
+        if (a[k] != b[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void *o2n_park_take(const void *allocator, uint64_t size, uint64_t align, uint64_t lr,
                     uint64_t fp)
 {
     release();
-    uint64_t site[3];
+    uint64_t site[O2N_PARK_SITE_N];
     site_of(lr, fp, site);
-    for (uint32_t i = 0; i < O2N_PARK_N; i++) {
-        O2nPark *e = &g_o2n_park.e[i];
-        uint32_t w = word(e);
-        /* The fields read after the word, checked by the swap of the word
-           (its generation changes with them). */
-        if ((w & O2N_PARK_STATE) != O2N_PARK_PARKED || e->size != size || e->align != align ||
-            e->allocator != allocator || e->site[0] != site[0] || e->site[1] != site[1] ||
-            e->site[2] != site[2]) {
-            continue;
+    /* Pick the oldest matching parked entry (FIFO), retrying if another thread
+       claims it first. */
+    for (;;) {
+        int32_t best = -1;
+        uint32_t best_w = 0;
+        uint64_t best_seq = UINT64_MAX;
+        uint64_t best_addr = 0;
+        for (uint32_t i = 0; i < O2N_PARK_N; i++) {
+            O2nPark *e = &g_o2n_park.e[i];
+            uint32_t w = word(e);
+            /* The fields read after the word, checked by the swap of the word
+               (its generation changes with them). */
+            if ((w & O2N_PARK_STATE) != O2N_PARK_PARKED || e->size != size || e->align != align ||
+                e->allocator != allocator || !site_eq(e->site, site)) {
+                continue;
+            }
+            uint64_t seq = e->seq;
+            if (best < 0 || seq < best_seq) {
+                best = (int32_t)i;
+                best_w = w;
+                best_seq = seq;
+                best_addr = e->addr;
+            }
         }
-        uint64_t a = e->addr;
-        if (word_cas(e, &w, with_state(w, O2N_PARK_LIVE))) {
+        if (best < 0) {
+            return NULL;
+        }
+        O2nPark *e = &g_o2n_park.e[best];
+        if (word_cas(e, &best_w, with_state(best_w, O2N_PARK_LIVE))) {
             __atomic_add_fetch(&g_o2n_park.taken, 1, __ATOMIC_RELAXED);
-            return (void *)(uintptr_t)a;
+            return (void *)(uintptr_t)best_addr;
         }
     }
-    return NULL;
 }
 
 void o2n_park_note(const void *allocator, uint64_t size, uint64_t align, uint64_t lr,
@@ -193,7 +226,7 @@ void o2n_park_note(const void *allocator, uint64_t size, uint64_t align, uint64_
             word_cas(e, &w, with_state(w, O2N_PARK_EMPTY));
         }
     }
-    uint64_t site[3];
+    uint64_t site[O2N_PARK_SITE_N];
     site_of(lr, fp, site);
     /* An empty entry, else (second round) the next live one with no GPU
        block kept over it. */
@@ -212,9 +245,10 @@ void o2n_park_note(const void *allocator, uint64_t size, uint64_t align, uint64_
         e->size = size;
         e->align = align;
         e->allocator = allocator;
-        e->site[0] = site[0];
-        e->site[1] = site[1];
-        e->site[2] = site[2];
+        for (uint32_t j = 0; j < O2N_PARK_SITE_N; j++) {
+            e->site[j] = site[j];
+        }
+        e->seq = 0;
         __atomic_store_n(&e->word, with_state(w + O2N_PARK_GEN_ONE, O2N_PARK_LIVE),
                          __ATOMIC_RELEASE);
         return;
