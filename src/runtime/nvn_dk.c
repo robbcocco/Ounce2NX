@@ -3105,11 +3105,14 @@ static uint64_t g_nvn_blocks_made;
    blocks kept over it, and the count drops only after the destroy: its
    memory goes back to the allocator with no GPU mapping left over it.
    RKEEP_BYTES bounds the game's memory held that way (64 blocks over SDL's
-   8 MiB transfer buffers would hold 512 MiB while a load has none free).
+   8 MiB transfer buffers would hold 512 MiB while a load has none free). At
+   64 MiB Mewgenics' battles made their 8 MiB blocks again and again: GPU
+   blocks took the service thread 1.5 to 2.5 ms a frame, 0.1 to 0.9 ms with
+   no bound.
    Service thread. */
 #define RKEEP_N 64
 #define RKEEP_NS (2000ull * 1000000ull)
-#define RKEEP_BYTES (64ull << 20)
+#define RKEEP_BYTES (256ull << 20)
 typedef struct {
     uint64_t cpu, size;
     uint32_t flags; /* what the block was asked for with */
