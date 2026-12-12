@@ -1257,9 +1257,13 @@ static void play_sample(uint8_t t, Handle h)
     }
 }
 
-/* Every 64-byte block of the window's samples, to sum by function (the log lines show only the most sampled): one
-   "window" line per thread, then "<module>+0x<offset> <samples>" lines. The
-   file is emptied at the run's first window. Stall thread. */
+/* Every 64-byte block of the window's samples, to sum by function (the log
+   lines show only the most sampled): one "window" line per thread, then
+   "<module>+0x<offset> <samples>" lines, then the same for the return
+   addresses of the samples away from an SVC, "lr <...> <samples>" (the lr:
+   who called a leaf, such as a memcpy) and "f1 <...> <samples>" (the first
+   frame record: who called that). The file is emptied at the run's first
+   window. Stall thread. */
 #define PLAY_NAME "play-profile.txt" /* in o2n_log_dir() */
 static void play_file(uint32_t from, uint32_t to)
 {
@@ -1277,12 +1281,15 @@ static void play_file(uint32_t from, uint32_t to)
         fprintf(f, "window frames %u-%u thread %u samples %u at_svc %u tid %lu\n", from, to, t,
                 g_play_samples[t], g_play_at_svc[t],
                 (unsigned long)(t >= 2 ? g_play_busy_tid[t] : 0));
-        for (uint32_t i = 0; i < PLAY_SLOTS; i++) {
-            const ProfSlot *s = &g_play[i];
-            if (s->n && s->t == t && s->kind == 0) {
-                char w[48];
-                o2n_gate_describe(s->addr, w, sizeof(w));
-                fprintf(f, "%s %u\n", w, s->n);
+        static const char *const k_pre[3] = {"", "lr ", "f1 "};
+        for (uint8_t kind = 0; kind < 3; kind++) {
+            for (uint32_t i = 0; i < PLAY_SLOTS; i++) {
+                const ProfSlot *s = &g_play[i];
+                if (s->n && s->t == t && s->kind == kind) {
+                    char w[48];
+                    o2n_gate_describe(s->addr, w, sizeof(w));
+                    fprintf(f, "%s%s %u\n", k_pre[kind], w, s->n);
+                }
             }
         }
     }
