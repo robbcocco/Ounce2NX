@@ -229,13 +229,17 @@ void o2n_park_note(const void *allocator, uint64_t size, uint64_t align, uint64_
     uint64_t site[O2N_PARK_SITE_N];
     site_of(lr, fp, site);
     /* An empty entry, else (second round) the next live one with no GPU
-       block kept over it. */
+       block kept over it; a block under O2N_PARK_MIN (a page-aligned one)
+       never takes the note of a larger one, which an NVN pool may still be
+       made over. */
     for (uint32_t k = 0; k < 2 * O2N_PARK_N; k++) {
         uint32_t i = __atomic_fetch_add(&g_o2n_park.cursor, 1, __ATOMIC_RELAXED) % O2N_PARK_N;
         O2nPark *e = &g_o2n_park.e[i];
         uint32_t w = word(e);
         uint32_t s = w & (O2N_PARK_STATE | O2N_PARK_KEPT);
-        if (s != O2N_PARK_EMPTY && (k < O2N_PARK_N || s != O2N_PARK_LIVE)) {
+        if (s != O2N_PARK_EMPTY &&
+            (k < O2N_PARK_N || s != O2N_PARK_LIVE ||
+             (size < O2N_PARK_MIN && e->size >= O2N_PARK_MIN))) {
             continue;
         }
         if (!word_cas(e, &w, with_state(w, O2N_PARK_WRITING))) {
