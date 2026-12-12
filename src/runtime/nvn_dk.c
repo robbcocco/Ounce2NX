@@ -4140,12 +4140,41 @@ void __wrap_dkMemBlockDestroy(DkMemBlock mb)
     __real_dkMemBlockDestroy(mb);
 }
 
+/* Why no live noted block holds [cpu, +size) for its GPU blocks (the log
+   of pools whose blocks went with them while the drop is on). */
+static const char *park_why(uint64_t cpu, uint64_t size)
+{
+    for (uint32_t i = 0; i < O2N_PARK_N; i++) {
+        const O2nPark *e = &g_o2n_park.e[i];
+        uint32_t s = __atomic_load_n(&e->word, __ATOMIC_ACQUIRE) & O2N_PARK_STATE;
+        if (s == O2N_PARK_EMPTY || s == O2N_PARK_WRITING || e->addr > cpu ||
+            cpu + size > e->addr + e->size) {
+            continue;
+        }
+        return s == O2N_PARK_LIVE ? "its noted block keeps all the GPU blocks it can"
+                                  : "its noted block was freed before the pool";
+    }
+    return "no noted block holds it (an allocation the hooks do not see, or a note given "
+           "to another)";
+}
+
 static void ranges_destroy(NvnPoolHost *h)
 {
     uint32_t slot = (uint32_t)(h - g_nvn.pools) + 1;
     uint64_t cpu = (uint64_t)(uintptr_t)h->cpu;
     /* Kept for the pool made over the same block again (rkeep_put). */
     int32_t park = h->nranges && h->nranges <= RKEEP_N ? park_hold(cpu, h->size, h->nranges) : -1;
+    if (park < 0 && h->nranges && __atomic_load_n(&g_o2n_free_drop.on, __ATOMIC_ACQUIRE)) {
+        static uint64_t unheld;
+        unheld++;
+        if (unheld <= 8 || !(unheld & (unheld - 1))) {
+            O2N_INFO("NVN: memory pool %u (0x%lx bytes at 0x%lx, flags 0x%x): its %u GPU "
+                     "block(s) go with it, %s (%lu pools so far)",
+                     slot, (unsigned long)h->size, (unsigned long)cpu, h->flags, h->nranges,
+                     h->nranges > RKEEP_N ? "more than RKEEP_N" : park_why(cpu, h->size),
+                     (unsigned long)unheld);
+        }
+    }
     NvnRange *e = h->ranges;
     while (e) {
         NvnRange *n = e->next;
