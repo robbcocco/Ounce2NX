@@ -17,6 +17,7 @@
 #include "o2n/giveback.h"
 #include "o2n/loader.h"
 #include "o2n/reclaim.h"
+#include "o2n/swap.h"
 
 /* A pass runs when less than this is free in the process. The NVN service
    keeps 128 MiB free for the game's own heap when it maps GPU memory
@@ -49,6 +50,13 @@
 /* The short spacing below RECLAIM_URGENT only after a pass that gave back
    at least this much. */
 #define RECLAIM_NOW_WORTH (32ull << 20)
+/* With swap active, free memory stays around 256..320 MiB (below
+   RECLAIM_BELOW): only start periodic zero-page scans below RECLAIM_SWAP_BELOW,
+   and back off once passes find less than RECLAIM_SWAP_WORTH. */
+#define RECLAIM_SWAP_BELOW (192ull << 20)
+#define RECLAIM_SWAP_WORTH (8ull << 20)
+#define RECLAIM_SWAP_BACKOFF_NS (30000ull * 1000000ull)
+#define RECLAIM_SWAP_NOW_NS (5000ull * 1000000ull)
 /* A background pass prescans at this priority, below the game's threads
    (its main thread runs at 44), on any of the application's cores: the
    supervisor (priority 24, core 0, the core the game pins its main thread
@@ -957,7 +965,9 @@ void o2n_reclaim_tick(void)
        pass now, whatever the free memory reads (the kernel's limit is what
        failed). */
     bool oom = __atomic_exchange_n(&g_o2n_commit.oom_want, 0, __ATOMIC_ACQ_REL) != 0;
-    if (!g_ready || (left >= RECLAIM_BELOW && !oom)) {
+    bool sw = o2n_swap_active();
+    uint64_t below = sw ? RECLAIM_SWAP_BELOW : RECLAIM_BELOW;
+    if (!g_ready || (left >= below && !oom)) {
         if (oom) {
             __atomic_add_fetch(&g_o2n_commit.oom_empty, 1, __ATOMIC_RELEASE);
         }
@@ -968,8 +978,12 @@ void o2n_reclaim_tick(void)
        rest before the next pass: then every RECLAIM_NOW_EVERY_NS, but only
        while passes give back RECLAIM_NOW_WORTH or more (an urgent pass
        prescans at the supervisor's priority, up to 1 GiB, so four a second
-       that find nothing would be the old periodic stutter again). */
-    uint64_t every = left < RECLAIM_URGENT && g_last_got >= RECLAIM_NOW_WORTH
+       that find nothing would be the old periodic stutter again). With swap
+       active, back off to 30 s once a pass finds little: swap already handles
+       memory pressure, and free_drop/memset prevent most zero-page bloat. */
+    uint64_t every = sw && g_stat.passes && g_last_got < RECLAIM_SWAP_WORTH
+                         ? RECLAIM_SWAP_BACKOFF_NS
+                     : left < RECLAIM_URGENT && g_last_got >= RECLAIM_NOW_WORTH
                          ? RECLAIM_NOW_EVERY_NS
                          : RECLAIM_EVERY_NS;
     if (!oom && g_last_pass && armTicksToNs(now - g_last_pass) < every) {
@@ -1053,11 +1067,19 @@ uint64_t o2n_reclaim_now(uint64_t want, bool failed)
         return 0;
     }
     u64 now = armGetSystemTick();
-    if (g_last_now && armTicksToNs(now - g_last_now) < RECLAIM_NOW_EVERY_NS) {
+    uint64_t cooldown = o2n_swap_active() && g_stat.passes && g_last_got < RECLAIM_SWAP_WORTH
+                            ? RECLAIM_SWAP_NOW_NS
+                            : RECLAIM_NOW_EVERY_NS;
+    if (g_last_now && armTicksToNs(now - g_last_now) < cooldown) {
         return 0;
     }
     g_last_now = now;
-    return pass(want, false, failed);
+    uint64_t passes = g_stat.passes;
+    uint64_t got = pass(want, false, failed);
+    if (g_stat.passes != passes) {
+        g_last_got = got; /* a pass that did not run (one under way, a refused pause) says nothing */
+    }
+    return got;
 }
 
 void o2n_reclaim_log_status(bool final)

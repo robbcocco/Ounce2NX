@@ -38,6 +38,8 @@
    has the same values). */
 #define O2N_COMMIT_OOM_WAIT_NS 5000000ull
 #define O2N_COMMIT_OOM_TRIES 400u
+/* Bit 63 of O2nCommit::swap_fault: set by commit_asm.s when ESR.WnR is 1. */
+#define O2N_COMMIT_SWAP_WRITE (1ull << 63)
 
 /* A faulting pc and the lr at the fault: a fault in a shared routine (a
    memcpy) says little by its pc alone. The exception entry counts each pair;
@@ -83,13 +85,14 @@ typedef struct {
     uint64_t oom_waits; /* 0x868 */
     /* Swap (o2n/swap.h): one bit per chunk, set while the swap keeps its
        content and it is unmapped (NULL: no swap). The exception entry puts
-       the index + 1 of a swapped chunk it faults on in swap_fault, adds 1 to
-       swap_bell and signals it (svcSignalToAddress), and waits until the
-       chunk is mapped or no longer swapped. */
+       the index + 1 of a swapped chunk it faults on in swap_fault (with bit 63
+       set when ESR.WnR indicates a write fault), adds 1 to swap_bell and
+       signals it (svcSignalToAddress), and waits until the chunk is mapped or
+       no longer swapped. */
     uint64_t *swapped;   /* 0x870 */
     uint64_t swap_fault; /* 0x878 */
     uint32_t swap_bell;  /* 0x880 */
-    uint32_t swap_pad;   /* 0x884 */
+    uint32_t swap_done;  /* 0x884 incremented and signaled after each swap-in */
     /* One bit per chunk, set while a chunk read back is mapped read-only and
        the swap still keeps its copy (NULL: no swap): if it goes out again
        unchanged, the copy serves. A write to it faults; the exception entry
@@ -149,6 +152,7 @@ _Static_assert(offsetof(O2nCommit, oom_waits) == 0x868, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, swapped) == 0x870, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, swap_fault) == 0x878, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, swap_bell) == 0x880, "commit_asm.s");
+_Static_assert(offsetof(O2nCommit, swap_done) == 0x884, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, clean) == 0x888, "commit_asm.s");
 
 extern O2nCommit g_o2n_commit;

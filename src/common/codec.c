@@ -6,6 +6,66 @@
 #include <switch.h>
 #endif
 
+static inline uint32_t rd32(const uint8_t *p)
+{
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+}
+
+/* Exact copy using unaligned 64-bit loads/stores (o2n_memcpy falls back to
+   byte-by-byte whenever src or dst is not 8-byte aligned). Safe when dst > src
+   and dst - src >= 8 (non-overlapping 8-byte forward steps). */
+static inline void lz4_copy(uint8_t *dst, const uint8_t *src, size_t n)
+{
+    while (n >= 8) {
+        __builtin_memcpy(dst, src, 8);
+        dst += 8;
+        src += 8;
+        n -= 8;
+    }
+    if (n >= 4) {
+        __builtin_memcpy(dst, src, 4);
+        dst += 4;
+        src += 4;
+        n -= 4;
+    }
+    if (n >= 2) {
+        __builtin_memcpy(dst, src, 2);
+        dst += 2;
+        src += 2;
+        n -= 2;
+    }
+    if (n) {
+        *dst = *src;
+    }
+}
+
+/* Copies in 8-byte chunks until dst >= dend (up to 7 bytes past dend); caller
+   guarantees at least 8 bytes of slack in both buffers. */
+static inline void lz4_wild_copy8(uint8_t *dst, const uint8_t *src, const uint8_t *dend)
+{
+    do {
+        __builtin_memcpy(dst, src, 8);
+        dst += 8;
+        src += 8;
+    } while (dst < dend);
+}
+
+/* Fills n bytes with an 8-byte repeating pattern v, without over-writing dst + n. */
+static inline void lz4_fill8(uint8_t *dst, uint64_t v, size_t n)
+{
+    while (n >= 8) {
+        __builtin_memcpy(dst, &v, 8);
+        dst += 8;
+        n -= 8;
+    }
+    const uint8_t *p = (const uint8_t *)&v;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = p[i];
+    }
+}
+
 long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstcap)
 {
     const uint8_t *ip = src;
@@ -29,9 +89,15 @@ long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t 
         if (lit > (size_t)(iend - ip) || lit > (size_t)(oend - op)) {
             return -1;
         }
-        o2n_memcpy(op, ip, lit);
-        op += lit;
-        ip += lit;
+        if (lit) {
+            if (lit + 8 <= (size_t)(iend - ip) && lit + 8 <= (size_t)(oend - op)) {
+                lz4_wild_copy8(op, ip, op + lit);
+            } else {
+                lz4_copy(op, ip, lit);
+            }
+            op += lit;
+            ip += lit;
+        }
         if (ip >= iend) {
             break; /* the last sequence has literals only */
         }
@@ -59,10 +125,36 @@ long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t 
             return -1;
         }
         const uint8_t *m = op - off;
-        if (off >= mlen) {
-            o2n_memcpy(op, m, mlen);
+        if (off >= 8) {
+            if (mlen + 8 <= (size_t)(oend - op)) {
+                lz4_wild_copy8(op, m, op + mlen);
+            } else {
+                lz4_copy(op, m, mlen);
+            }
+        } else if (off == 1) {
+            uint64_t v = (uint64_t)m[0] * 0x0101010101010101ULL;
+            if (mlen + 8 <= (size_t)(oend - op)) {
+                uint8_t *d = op, *dend = op + mlen;
+                do {
+                    __builtin_memcpy(d, &v, 8);
+                    d += 8;
+                } while (d < dend);
+            } else {
+                lz4_fill8(op, v, mlen);
+            }
+        } else if (off == 4) {
+            uint32_t w;
+            __builtin_memcpy(&w, m, 4);
+            uint32_t pat[2] = {w, w};
+            uint64_t v;
+            __builtin_memcpy(&v, pat, 8);
+            lz4_fill8(op, v, mlen);
+        } else if (off == 2) {
+            uint8_t pat[8] = {m[0], m[1], m[0], m[1], m[0], m[1], m[0], m[1]};
+            uint64_t v;
+            __builtin_memcpy(&v, pat, 8);
+            lz4_fill8(op, v, mlen);
         } else {
-            /* Overlapping copies are the RLE case; copy byte by byte. */
             for (size_t i = 0; i < mlen; i++) {
                 op[i] = m[i];
             }
@@ -70,11 +162,6 @@ long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t 
         op += mlen;
     }
     return (long)(op - dst);
-}
-
-static uint32_t rd32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
 /* A length's extra bytes after a nibble of 15. */
@@ -88,85 +175,132 @@ static uint8_t *put_len(uint8_t *op, size_t len)
 }
 
 #define LZ4C_HASH_BITS 12
-#define LZ4C_NONE UINT32_MAX
+
+static inline uint32_t lz4_hash(uint32_t v)
+{
+    return (v * 2654435761u) >> (32 - LZ4C_HASH_BITS);
+}
 
 long o2n_lz4_compress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap)
 {
     if (n > 65536) {
         return -1;
     }
-    uint32_t tab[1u << LZ4C_HASH_BITS];
-    for (size_t i = 0; i < (1u << LZ4C_HASH_BITS); i++) {
-        tab[i] = LZ4C_NONE;
-    }
-    size_t ip = 0, anchor = 0, misses = 0;
+    /* Zero-initialized 16-bit offsets (8 KiB, fits in L1D); scanning from
+       ip = 1 ensures r < ip always (an untouched slot holds 0, which either
+       mismatches rd32(src) or is a genuine match at offset 0). */
+    uint16_t tab[1u << LZ4C_HASH_BITS];
+    __builtin_memset(tab, 0, sizeof(tab));
     uint8_t *op = dst, *oend = dst + cap;
+    size_t anchor = 0;
     /* A match starts at least 12 bytes before the end and ends at least 5
        before it (the format's last literals). */
-    size_t limit = n >= 13 ? n - 12 : 0, mlimit = n >= 5 ? n - 5 : 0;
-    while (ip < limit) {
-        uint32_t v = rd32(src + ip);
-        uint32_t h = (v * 2654435761u) >> (32 - LZ4C_HASH_BITS);
-        uint32_t ref = tab[h];
-        tab[h] = (uint32_t)ip;
-        if (ref == LZ4C_NONE || rd32(src + ref) != v) {
-            /* Longer steps the longer nothing matches (as LZ4 does): data
-               that does not compress goes by quickly. */
-            ip += 1 + (misses++ >> 6);
-            continue;
-        }
-        misses = 0;
-        size_t r = ref;
-        while (ip > anchor && r > 0 && src[ip - 1] == src[r - 1]) {
-            ip--;
-            r--;
-        }
-        size_t len = 4;
-        while (ip + len + 8 <= mlimit) {
-            uint64_t a, b;
-            __builtin_memcpy(&a, src + ip + len, 8);
-            __builtin_memcpy(&b, src + r + len, 8);
-            if (a != b) {
-                len += (size_t)__builtin_ctzll(a ^ b) / 8; /* little-endian */
+    if (n >= 13) {
+        size_t limit = n - 12, mlimit = n - 5;
+        size_t ip = 1;
+        uint32_t forwardV = rd32(src + ip);
+        uint32_t forwardH = lz4_hash(forwardV);
+        for (;;) {
+            size_t forwardIp = ip;
+            uint32_t step = 1;
+            uint32_t searchMatchNb = 1u << 6;
+            size_t r;
+            uint32_t v;
+            do {
+                uint32_t h = forwardH;
+                v = forwardV;
+                ip = forwardIp;
+                forwardIp += step;
+                step = searchMatchNb++ >> 6;
+                if (forwardIp > limit) {
+                    goto last_literals;
+                }
+                r = tab[h];
+                forwardV = rd32(src + forwardIp);
+                forwardH = lz4_hash(forwardV);
+                tab[h] = (uint16_t)ip;
+            } while (rd32(src + r) != v);
+
+            while (ip > anchor && r > 0 && src[ip - 1] == src[r - 1]) {
+                ip--;
+                r--;
+            }
+            size_t len = 4;
+            while (ip + len + 8 <= mlimit) {
+                uint64_t a, b;
+                __builtin_memcpy(&a, src + ip + len, 8);
+                __builtin_memcpy(&b, src + r + len, 8);
+                if (a != b) {
+                    len += (size_t)__builtin_ctzll(a ^ b) / 8; /* little-endian */
+                    break;
+                }
+                len += 8;
+            }
+            while (ip + len < mlimit && src[ip + len] == src[r + len]) {
+                len++;
+            }
+            size_t lit = ip - anchor;
+            size_t ml = len - 4;
+            size_t need = 3 + lit;
+            if (lit >= 15) {
+                need += (lit - 15) / 255 + 1;
+            }
+            if (ml >= 15) {
+                need += (ml - 15) / 255 + 1;
+            }
+            if ((size_t)(oend - op) < need) {
+                return -1;
+            }
+            uint8_t *token = op++;
+            if (lit >= 15) {
+                *token = 15 << 4;
+                op = put_len(op, lit - 15);
+            } else {
+                *token = (uint8_t)(lit << 4);
+            }
+            if (lit) {
+                if (lit + 8 <= (size_t)(oend - op) && anchor + lit + 8 <= n) {
+                    lz4_wild_copy8(op, src + anchor, op + lit);
+                } else {
+                    lz4_copy(op, src + anchor, lit);
+                }
+                op += lit;
+            }
+            size_t off = ip - r;
+            *op++ = (uint8_t)off;
+            *op++ = (uint8_t)(off >> 8);
+            if (ml >= 15) {
+                *token |= 15;
+                op = put_len(op, ml - 15);
+            } else {
+                *token |= (uint8_t)ml;
+            }
+            ip += len;
+            anchor = ip;
+            if (ip >= limit) {
                 break;
             }
-            len += 8;
+            tab[lz4_hash(rd32(src + ip - 2))] = (uint16_t)(ip - 2);
+            forwardV = rd32(src + ip);
+            forwardH = lz4_hash(forwardV);
         }
-        while (ip + len < mlimit && src[ip + len] == src[r + len]) {
-            len++;
-        }
-        size_t lit = ip - anchor;
-        if ((size_t)(oend - op) < 1 + lit / 255 + 1 + lit + 2 + (len - 4) / 255 + 1) {
-            return -1;
-        }
-        uint8_t *token = op++;
-        *token = (uint8_t)((lit >= 15 ? 15 : lit) << 4);
-        if (lit >= 15) {
-            op = put_len(op, lit - 15);
-        }
-        o2n_memcpy(op, src + anchor, lit);
-        op += lit;
-        size_t off = ip - r;
-        *op++ = (uint8_t)off;
-        *op++ = (uint8_t)(off >> 8);
-        size_t ml = len - 4;
-        *token |= (uint8_t)(ml >= 15 ? 15 : ml);
-        if (ml >= 15) {
-            op = put_len(op, ml - 15);
-        }
-        ip += len;
-        anchor = ip;
     }
+last_literals:;
     size_t lit = n - anchor;
-    if ((size_t)(oend - op) < 1 + lit / 255 + 1 + lit) {
+    size_t need = 1 + lit + (lit >= 15 ? (lit - 15) / 255 + 1 : 0);
+    if ((size_t)(oend - op) < need) {
         return -1;
     }
-    *op++ = (uint8_t)((lit >= 15 ? 15 : lit) << 4);
     if (lit >= 15) {
+        *op++ = 15 << 4;
         op = put_len(op, lit - 15);
+    } else {
+        *op++ = (uint8_t)(lit << 4);
     }
-    o2n_memcpy(op, src + anchor, lit);
-    op += lit;
+    if (lit) {
+        lz4_copy(op, src + anchor, lit);
+        op += lit;
+    }
     return (long)(op - dst);
 }
 

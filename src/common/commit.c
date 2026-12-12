@@ -54,6 +54,7 @@ bool o2n_commit_init(O2nCommit *c, uint64_t base, uint64_t cap, uint32_t shift,
     c->swapped = 0;
     c->swap_fault = 0;
     c->swap_bell = 0;
+    c->swap_done = 0;
     c->clean = 0;
     c->writable = 0;
     c->swap_in = 0;
