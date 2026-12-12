@@ -69,8 +69,15 @@
 #define NONE UINT32_MAX
 #define RC_TIMED_OUT 0xea01u /* KERNELRESULT(TimedOut) */
 /* Chunks read back at once: the one asked for and those after it in memory
-   that went out with it (the game reads on where it read). */
-#define SWAP_AHEAD 8u
+   that went out with it (the game reads on where it read). A fault that
+   goes on where a stream of faults left off doubles its stream's window up
+   to SWAP_AHEAD (Mewgenics' loaders copy out of whole files read into
+   memory, which the swap took out meanwhile); a run read from the file
+   stops at SWAP_AHEAD_FILE chunks, one read of the card. */
+#define SWAP_AHEAD 32u
+#define SWAP_AHEAD_FILE 8u
+/* Streams of faults followed at once (Mewgenics loads on four threads). */
+#define SWAP_STREAMS 8u
 
 /* Pages in the compressed range or in the file. */
 typedef struct {
@@ -113,11 +120,17 @@ static struct {
     uint8_t *out_buf; /* SWAP_BATCH chunks: the copies one pause takes */
     uint8_t *wr_buf;  /* SWAP_BATCH chunks: one write of chunks as they are */
     uint8_t *on_buf;  /* SWAP_BATCH chunks: one move on to the file */
-    uint8_t *in_buf;  /* SWAP_AHEAD chunks: read back */
-    uint8_t *z_buf;   /* SWAP_AHEAD chunks: compressed, read from the file */
-    uint64_t last_in_end;      /* chunk index right after the previous swap_in batch */
-    uint32_t seq_window;       /* adaptive sequential read-ahead window (1..SWAP_AHEAD) */
-    uint64_t req[SWAP_REQS];   /* index + 1 asked for by o2n_commit_range's callers */
+    uint8_t *in_buf; /* SWAP_AHEAD chunks: read back */
+    uint8_t *z_buf;  /* SWAP_AHEAD_FILE chunks: compressed, read from the file */
+    /* Per-stream sequential read-ahead tracker (LRU): keeps concurrent worker
+       threads (e.g. Mewgenics' 4 SWF loaders) from resetting each other's run. */
+    struct {
+        uint64_t end;    /* chunk index right after the stream's last swap_in batch (0: empty) */
+        uint64_t stamp;  /* monotonic LRU counter */
+        uint32_t window; /* adaptive sequential read-ahead window (1..SWAP_AHEAD) */
+    } streams[SWAP_STREAMS];
+    uint64_t stream_stamp;
+    uint64_t req[SWAP_REQS]; /* index + 1 asked for by o2n_commit_range's callers */
     uint64_t oom_seen;       /* g_o2n_commit.oom_waits at the last look */
     uint64_t room;           /* bytes o2n_swap_room's callers want free (0: none) */
     /* The swap thread (out, in, and chunks to the file as they are), the
@@ -128,6 +141,7 @@ static struct {
     bool helper;               /* the compressing helper runs */
     Mutex lock;
     uint64_t busy[SWAP_AHEAD]; /* index + 1 of chunks being read back: their places stay */
+    uint32_t busy_n;           /* entries of busy in use (0 outside swap_in) */
     uint32_t on_bell;          /* rung when compressed chunks pile up */
     bool on_now;               /* the swap thread wants room: move on below ram_cap too */
     uint32_t reading;          /* the swap thread reads chunks back (the file thread yields) */
@@ -397,7 +411,7 @@ static void sd_drop(uint64_t idx)
 /* A chunk being read back. Lock held. */
 static bool is_busy(uint64_t idx)
 {
-    for (uint32_t i = 0; i < SWAP_AHEAD; i++) {
+    for (uint32_t i = 0; i < g_sw.busy_n; i++) {
         if (g_sw.busy[i] == idx + 1) {
             return true;
         }
@@ -1277,8 +1291,8 @@ static void in_failed(uint64_t idx, const char *what)
 /* Reads the chunk back, with adaptive sequential read-ahead while there is
    room, all mapped in one pause. Random RAM faults read back 1 chunk to keep
    the user-exception slot pause short and avoid pulling unused chunks; sequential
-   faults ramp 1 -> 2 -> 4 -> SWAP_AHEAD. SD file faults coalesce contiguous
-   on-disk chunks up to SWAP_AHEAD in one seek-free read. If write is true (a
+   faults ramp 1 -> 2 -> 4 -> ... -> SWAP_AHEAD. SD file faults coalesce contiguous
+   on-disk chunks up to SWAP_AHEAD_FILE in one seek-free read. If write is true (a
    write fault or an SVC/GPU range), chunk 0 is left writable and its old copy
    is dropped immediately instead of taking a second fault. */
 static void swap_in(uint64_t idx, bool write)
@@ -1290,12 +1304,28 @@ static void swap_in(uint64_t idx, bool write)
     }
     InJob j = {.write = write, .n = 0};
     Place pl[SWAP_AHEAD];
-    bool seq = g_sw.last_in_end && idx >= g_sw.last_in_end && idx <= g_sw.last_in_end + 2;
-    if (seq) {
-        uint32_t next = g_sw.seq_window ? g_sw.seq_window * 2 : 2;
-        g_sw.seq_window = next > SWAP_AHEAD ? SWAP_AHEAD : next;
-    } else {
-        g_sw.seq_window = 1;
+    uint32_t slot = 0, win = 1;
+    bool seq = false;
+    for (uint32_t s = 0; s < SWAP_STREAMS; s++) {
+        uint64_t end = g_sw.streams[s].end;
+        if (end && idx >= end && idx <= end + 2) {
+            slot = s;
+            seq = true;
+            uint32_t next = g_sw.streams[s].window ? g_sw.streams[s].window * 2 : 2;
+            win = next > SWAP_AHEAD ? SWAP_AHEAD : next;
+            break;
+        }
+    }
+    if (!seq) {
+        for (uint32_t s = 0; s < SWAP_STREAMS; s++) {
+            if (!g_sw.streams[s].end) {
+                slot = s;
+                break;
+            }
+            if (g_sw.streams[s].stamp < g_sw.streams[slot].stamp) {
+                slot = s;
+            }
+        }
     }
     /* Read ahead unless memory is short (g_sw.urgent: under SWAP_LOW / 2, or
        threads wait for it): the swap takes the oldest chunks out for it. */
@@ -1304,8 +1334,8 @@ static void swap_in(uint64_t idx, bool write)
     mutexLock(&g_sw.lock);
     if (g_sw.z_at[idx] != NONE || g_sw.sd_at[idx] != NONE) {
         uint32_t want = !can_ahead               ? 1u
-                        : g_sw.z_at[idx] == NONE ? SWAP_AHEAD
-                                                 : g_sw.seq_window;
+                        : g_sw.z_at[idx] == NONE ? SWAP_AHEAD_FILE
+                                                 : win;
         for (uint64_t x = idx; x < g_sw.nchunks && j.n < want; x++) {
             if (x > idx && (!bit(c->swapped, x) || bit(c->bitmap, x))) {
                 break;
@@ -1313,8 +1343,7 @@ static void swap_in(uint64_t idx, bool write)
             if (g_sw.z_at[x] == NONE && g_sw.sd_at[x] == NONE) {
                 break;
             }
-            if (x > idx && pl[0].z_at == NONE && g_sw.z_at[x] != NONE &&
-                x - idx >= g_sw.seq_window) {
+            if (x > idx && pl[0].z_at == NONE && g_sw.z_at[x] != NONE && x - idx >= win) {
                 break;
             }
             pl[j.n] = (Place){g_sw.z_at[x], g_sw.sd_at[x], g_sw.zlen[x]};
@@ -1322,6 +1351,7 @@ static void swap_in(uint64_t idx, bool write)
             j.idx[j.n++] = x;
         }
     }
+    g_sw.busy_n = j.n;
     mutexUnlock(&g_sw.lock);
     if (!j.n) {
         /* Cannot happen: a swapped chunk is kept somewhere. It reads zero now. */
@@ -1381,6 +1411,7 @@ static void swap_in(uint64_t idx, bool write)
     }
     uint32_t mapped_n = 0;
     mutexLock(&g_sw.lock);
+    g_sw.busy_n = 0;
     for (uint32_t k = 0; k < j.n; k++) {
         g_sw.busy[k] = 0;
         if (j.gone[k]) {
@@ -1419,7 +1450,9 @@ static void swap_in(uint64_t idx, bool write)
     }
     bool forget = __atomic_load_n(&g_sw.zclean_bytes, __ATOMIC_RELAXED) > g_sw.clean_cap;
     mutexUnlock(&g_sw.lock);
-    g_sw.last_in_end = idx + (mapped_n ? mapped_n : 1);
+    g_sw.streams[slot].end = idx + (mapped_n ? mapped_n : 1);
+    g_sw.streams[slot].window = win;
+    g_sw.streams[slot].stamp = ++g_sw.stream_stamp;
     if (forget) {
         on_ring();
     }
@@ -1677,7 +1710,7 @@ bool o2n_swap_start(const char *path, uint32_t mib, uint32_t ram_mib)
     g_sw.wr_buf = (uint8_t *)aligned_alloc(0x1000, SWAP_BATCH * g_sw.chunk);
     g_sw.on_buf = (uint8_t *)aligned_alloc(0x1000, SWAP_BATCH * g_sw.chunk);
     g_sw.in_buf = (uint8_t *)aligned_alloc(0x1000, SWAP_AHEAD * g_sw.chunk);
-    g_sw.z_buf = (uint8_t *)aligned_alloc(0x1000, SWAP_AHEAD * g_sw.chunk);
+    g_sw.z_buf = (uint8_t *)aligned_alloc(0x1000, SWAP_AHEAD_FILE * g_sw.chunk);
     if (!c->swapped || !c->clean || !g_sw.z_at || !g_sw.sd_at || !g_sw.zlen || !g_sw.born ||
         !g_sw.packed ||
         !g_sw.out_buf || !g_sw.wr_buf || !g_sw.on_buf || !g_sw.in_buf || !g_sw.z_buf ||
