@@ -896,7 +896,7 @@ static void supervise(Handle game_thread)
                 }
             }
         }
-        o2n_logfile_pump();
+        o2n_logfile_pump_periodic();
     }
 
     /* Let the stopping thread finish its log lines. */

@@ -46,7 +46,8 @@ void o2n_log_set_dir(const char *game);
 
 /* Log file (launcher main thread only). */
 bool o2n_logfile_open(const char *path);
-void o2n_logfile_pump(void); /* drain the ring to the file and fsync */
+void o2n_logfile_pump(void);          /* drain the ring to the file and fsync */
+void o2n_logfile_pump_periodic(void); /* drain the ring; fsync every 5 s or on error */
 void o2n_logfile_close(void);
 void o2n_logfile_set_mirror(void (*print)(const char *line, size_t len));
 

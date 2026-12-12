@@ -1,5 +1,7 @@
 /* Log ring consumer: launcher main thread only (uses newlib and fsdev). */
 
+#include <switch.h>
+
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -34,9 +36,16 @@ void o2n_log_set_dir(const char *game)
     }
 }
 
+/* Periodic supervisor sync spacing (ns): avoids fsync() on the SD card every
+   100 ms tick while still flushing immediately on errors or explicit pumps. */
+#define LOG_SYNC_EVERY_NS 5000000000ULL
+
 static FILE *g_file;
 static void (*g_mirror)(const char *line, size_t len);
 static uint64_t g_dropped_seen;
+static u64 g_last_sync;
+static bool g_dirty;
+static bool g_saw_err;
 
 static void sink(void *ctx, const char *line, size_t len)
 {
@@ -44,6 +53,10 @@ static void sink(void *ctx, const char *line, size_t len)
     if (g_file) {
         fwrite(line, 1, len, g_file);
         fputc('\n', g_file);
+        g_dirty = true;
+        if (len >= 2 && line[0] == 'E' && line[1] == ' ') {
+            g_saw_err = true;
+        }
     }
     if (g_mirror) {
         g_mirror(line, len);
@@ -71,11 +84,14 @@ bool o2n_logfile_open(const char *path)
        Each pump still ends with a flush. */
     if (g_file) {
         setvbuf(g_file, NULL, _IOFBF, 16u << 10);
+        g_dirty = false;
+        g_saw_err = false;
+        g_last_sync = armGetSystemTick();
     }
     return g_file != NULL;
 }
 
-void o2n_logfile_pump(void)
+static void pump(bool force_sync)
 {
     uint64_t dropped = o2n_log_dropped();
     if (dropped != g_dropped_seen) {
@@ -86,10 +102,33 @@ void o2n_logfile_pump(void)
         g_dropped_seen = dropped;
     }
     size_t lines = o2n_log_drain(sink, NULL);
-    if (g_file && lines) {
+    if (!g_file || !g_dirty) {
+        return;
+    }
+    /* Every pump hands its lines to the file system (a process closed from
+       HOME keeps them); only the fsync waits for LOG_SYNC_EVERY_NS. */
+    if (lines) {
+        fflush(g_file);
+    }
+    u64 now = armGetSystemTick();
+    if (force_sync || g_saw_err || !g_last_sync ||
+        armTicksToNs(now - g_last_sync) >= LOG_SYNC_EVERY_NS) {
         fflush(g_file);
         fsync(fileno(g_file));
+        g_dirty = false;
+        g_saw_err = false;
+        g_last_sync = now;
     }
+}
+
+void o2n_logfile_pump(void)
+{
+    pump(true);
+}
+
+void o2n_logfile_pump_periodic(void)
+{
+    pump(false);
 }
 
 void o2n_logfile_close(void)
