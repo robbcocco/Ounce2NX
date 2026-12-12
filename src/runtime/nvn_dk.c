@@ -16310,8 +16310,9 @@ static void fp_window_log(void)
         O2N_INFO_LONG("frame pacing: scene GPU time: %lu shown frames timed for the %s resolution "
                  "controller, GPU %lu.%lu ms a shown frame on average, most %lu.%lu ms, of the "
                  "%lu.%lu ms a frame at %u fps allows, plus %lu.%lu ms on average for the part "
-                 "of a frame the GPU does not run (measured on the %lu that came late; %lu "
-                 "hitches left out, %lu with too many timestamps to time); the controller read "
+                 "of a frame the GPU does not run (measured on the %lu late frames that followed "
+                 "another late one; %lu hitches left out, %lu with too many timestamps to time); "
+                 "the controller read "
                  "the figure %lu times; holds so far: %lu for frames over the budget, %lu under "
                  "it",
                  (unsigned long)g_sgt.n, g_live_on ? "runtime's" : "game's",
@@ -16705,12 +16706,15 @@ static uint64_t fp_gpu_us(uint64_t ticks)
    present to present, less the runtime's fps_limit sleep and the present's
    waits for a swapchain image and in dkQueuePresentImage: what is left of a
    late frame is its work), at most half the budget so
-   one slow frame does not empty the scene; on frames on time it is not
-   known (they wait for the display), so the last figure fades by 1/512 a
-   frame and the controller tries a larger size now and then. A frame of
-   more than three budgets is a hitch (a load, a first use of shaders): the
-   last figure stays. */
+   one slow frame does not empty the scene; only consecutive late frames
+   feed it (at least two in a row), so an isolated swap fault or resize
+   frame does not pin the figure up; on frames on time it is not known
+   (they wait for the display), so the last figure fades by 1/256 a frame
+   and the controller tries a larger size now and then. A frame of more
+   than three budgets is a hitch (a load, a first use of shaders): the
+   last figure stays and the late run resets. */
 static uint64_t g_sgt_rest_us; /* the part of a frame the GPU does not run */
+static uint32_t g_sgt_late_run;
 static void sgt_note(uint64_t r, uint64_t gpu_us, uint64_t took_us)
 {
     uint32_t fps = sgt_fps_now();
@@ -16719,18 +16723,23 @@ static void sgt_note(uint64_t r, uint64_t gpu_us, uint64_t took_us)
     }
     uint64_t budget_us = 1000000u / fps;
     if (gpu_us > 3 * budget_us || took_us > 3 * budget_us) {
+        g_sgt_late_run = 0;
         g_sgt.hitches++;
         return;
     }
     if (took_us > budget_us + budget_us / 16) {
-        uint64_t rest = took_us > gpu_us ? took_us - gpu_us : 0;
-        if (rest > budget_us / 2) {
-            rest = budget_us / 2;
+        g_sgt_late_run++;
+        if (g_sgt_late_run >= 2) {
+            uint64_t rest = took_us > gpu_us ? took_us - gpu_us : 0;
+            if (rest > budget_us / 2) {
+                rest = budget_us / 2;
+            }
+            g_sgt_rest_us = (3 * g_sgt_rest_us + rest + 3) / 4;
+            g_sgt.late++;
         }
-        g_sgt_rest_us = (3 * g_sgt_rest_us + rest + 3) / 4;
-        g_sgt.late++;
     } else {
-        g_sgt_rest_us -= (g_sgt_rest_us + 511) / 512;
+        g_sgt_late_run = 0;
+        g_sgt_rest_us -= (g_sgt_rest_us + 255) / 256;
     }
     uint64_t load_us = gpu_us + g_sgt_rest_us;
     g_sgt.rest_us += g_sgt_rest_us;
