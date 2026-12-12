@@ -2934,9 +2934,17 @@ static bool nvnMemoryPoolInitialize(NvnPool *p, const NvnPoolBuilder *b)
     p->size = b->size;
     p->slot = slot;
     cpu_span_note(slot, (b->flags & NVN_POOL_VIRTUAL) ? NULL : b->mem, b->size);
-    O2N_INFO("NVN: memory pool %u: 0x%lx bytes at 0x%lx, flags 0x%x%s", slot,
-             (unsigned long)b->size, (unsigned long)(uintptr_t)b->mem, b->flags,
-             (b->flags & NVN_POOL_VIRTUAL) ? " (virtual: its GPU range comes at first use)" : "");
+    static uint64_t pool_inits;
+    uint64_t pn = __atomic_add_fetch(&pool_inits, 1, __ATOMIC_RELAXED);
+    if (pn <= 64 || (b->flags & NVN_POOL_VIRTUAL) || !(pn & (pn - 1))) {
+        O2N_INFO("NVN: memory pool %u: 0x%lx bytes at 0x%lx, flags 0x%x%s", slot,
+                 (unsigned long)b->size, (unsigned long)(uintptr_t)b->mem, b->flags,
+                 (b->flags & NVN_POOL_VIRTUAL) ? " (virtual: its GPU range comes at first use)"
+                                               : "");
+    } else {
+        O2N_DEBUG("NVN: memory pool %u: 0x%lx bytes at 0x%lx, flags 0x%x", slot,
+                  (unsigned long)b->size, (unsigned long)(uintptr_t)b->mem, b->flags);
+    }
     if (!(b->flags & NVN_POOL_VIRTUAL)) {
         o2n_nvn_drop_check(slot, b->flags, b->mem, b->size);
     }
