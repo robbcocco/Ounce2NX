@@ -420,6 +420,14 @@ static bool fix_meminfo_lazy(MemoryInfo *mi, uint64_t addr)
             mi->ipc_refcount = 0;
             mi->device_refcount = 0;
         }
+        /* A chunk the swap read back is read-only while it keeps its copy
+           (o2n/commit.h clean); the game wrote it as heap. */
+        uint64_t *clean = __atomic_load_n(&g_o2n_commit.clean, __ATOMIC_ACQUIRE);
+        uint64_t idx = (addr - g_o2n_commit.base) >> g_o2n_commit.shift;
+        if (mi->perm == Perm_R && clean &&
+            ((__atomic_load_n(&clean[idx / 64], __ATOMIC_ACQUIRE) >> (idx % 64)) & 1)) {
+            mi->perm = Perm_Rw;
+        }
         mi->addr = lo;
         mi->size = hi - lo;
     } else {

@@ -90,7 +90,17 @@ typedef struct {
     uint64_t swap_fault; /* 0x878 */
     uint32_t swap_bell;  /* 0x880 */
     uint32_t swap_pad;   /* 0x884 */
+    /* One bit per chunk, set while a chunk read back is mapped read-only and
+       the swap still keeps its copy (NULL: no swap): if it goes out again
+       unchanged, the copy serves. A write to it faults; the exception entry
+       clears the bit first, then makes the chunk writable and resumes.
+       o2n_commit_try_range does the same for SVC arguments and
+       o2n_commit_writable for GPU memory, which the kernel and the GPU
+       write without a fault. */
+    uint64_t *clean;     /* 0x888 */
     /* C only. */
+    /* Makes a clean chunk writable (svcSetMemoryPermission). */
+    O2nCommitMapFn writable;
     /* Reads a swapped chunk back (o2n_commit_try_range): 0 once it is
        mapped or no longer swapped, else the result that stopped it. */
     uint32_t (*swap_in)(uint64_t idx);
@@ -139,6 +149,7 @@ _Static_assert(offsetof(O2nCommit, oom_waits) == 0x868, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, swapped) == 0x870, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, swap_fault) == 0x878, "commit_asm.s");
 _Static_assert(offsetof(O2nCommit, swap_bell) == 0x880, "commit_asm.s");
+_Static_assert(offsetof(O2nCommit, clean) == 0x888, "commit_asm.s");
 
 extern O2nCommit g_o2n_commit;
 
@@ -224,6 +235,14 @@ uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap);
 /* Clears chunk idx's swapped bit; true if this call cleared it (its content
    in the swap file is then not wanted any more). */
 bool o2n_commit_take_swapped(const O2nCommit *c, uint64_t idx);
+
+/* Clears chunk idx's clean bit; true if this call cleared it. */
+bool o2n_commit_take_clean(const O2nCommit *c, uint64_t idx);
+
+/* Makes every clean chunk [addr, addr + size) shares with the heap writable
+   (the bit first, then c->writable): memory a device or the kernel is about
+   to write without a fault. Safe on any thread. */
+void o2n_commit_writable(O2nCommit *c, uint64_t addr, uint64_t size);
 
 /* The kernel maps and unmaps memory in pages of this size. */
 #define O2N_COMMIT_PAGE 0x1000u

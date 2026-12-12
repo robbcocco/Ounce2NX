@@ -54,6 +54,8 @@ bool o2n_commit_init(O2nCommit *c, uint64_t base, uint64_t cap, uint32_t shift,
     c->swapped = 0;
     c->swap_fault = 0;
     c->swap_bell = 0;
+    c->clean = 0;
+    c->writable = 0;
     c->swap_in = 0;
     c->oom_tries = O2N_COMMIT_OOM_TRIES;
     return true;
@@ -106,6 +108,50 @@ bool o2n_commit_take_swapped(const O2nCommit *c, uint64_t idx)
 {
     uint64_t bit = 1ULL << (idx % 64);
     return c->swapped && (__atomic_fetch_and(&c->swapped[idx / 64], ~bit, __ATOMIC_ACQ_REL) & bit);
+}
+
+bool o2n_commit_take_clean(const O2nCommit *c, uint64_t idx)
+{
+    uint64_t bit = 1ULL << (idx % 64);
+    return c->clean && (__atomic_load_n(&c->clean[idx / 64], __ATOMIC_ACQUIRE) & bit) &&
+           (__atomic_fetch_and(&c->clean[idx / 64], ~bit, __ATOMIC_ACQ_REL) & bit);
+}
+
+/* A clean chunk made writable: the bit first, so the swap, which takes the
+   bit with the game paused, never finds a writable chunk marked clean. */
+static void unclean(O2nCommit *c, uint64_t idx)
+{
+    if (o2n_commit_take_clean(c, idx) && c->writable &&
+        c->writable(c->base + (idx << c->shift), 1ULL << c->shift)) {
+        /* Still read-only (no kernel memory block for the change, say): clean
+           again if still mapped (not dropped meanwhile), so the next write or
+           SVC tries again. */
+        if (bit_set(c, idx)) {
+            __atomic_fetch_or(&c->clean[idx / 64], 1ULL << (idx % 64), __ATOMIC_ACQ_REL);
+        }
+    }
+}
+
+void o2n_commit_writable(O2nCommit *c, uint64_t addr, uint64_t size)
+{
+    uint64_t limit = __atomic_load_n(&c->limit, __ATOMIC_ACQUIRE);
+    if (!c->clean || !size || !limit) {
+        return;
+    }
+    uint64_t end = addr + size;
+    if (end < addr) {
+        end = UINT64_MAX;
+    }
+    uint64_t lo = addr > c->base ? addr : c->base;
+    uint64_t hi = end < c->base + limit ? end : c->base + limit;
+    if (lo >= hi) {
+        return;
+    }
+    uint64_t first = (lo - c->base) >> c->shift;
+    uint64_t last = (hi - 1 - c->base) >> c->shift;
+    for (uint64_t idx = first; idx <= last; idx++) {
+        unclean(c, idx);
+    }
 }
 
 bool o2n_commit_mark(O2nCommit *c, uint64_t idx)
@@ -168,6 +214,8 @@ uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64
             }
         }
         if (bit_set(c, idx)) {
+            /* The kernel writes SVC arguments without a fault. */
+            unclean(c, idx);
             if (!hole_set(c, idx)) {
                 continue;
             }
@@ -231,10 +279,16 @@ uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap)
         o2n_commit_take_swapped(c, idx); /* its content is not needed either */
         return 0;
     }
+    /* Its copy is not wanted either; marked clean again if the unmap fails
+       (it is still read-only then). */
+    bool clean = o2n_commit_take_clean(c, idx);
     uint64_t chunk = c->base + (idx << c->shift);
     uint32_t rc = unmap(chunk, 1ULL << c->shift);
     if (rc) {
         __atomic_fetch_or(&c->bitmap[idx / 64], bit, __ATOMIC_ACQ_REL);
+        if (clean) {
+            __atomic_fetch_or(&c->clean[idx / 64], bit, __ATOMIC_ACQ_REL);
+        }
         return rc;
     }
     __atomic_fetch_sub(&c->chunks, 1, __ATOMIC_RELAXED);
