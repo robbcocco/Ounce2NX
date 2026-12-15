@@ -69,8 +69,8 @@ ICON_MAX = 0x20000
 def icon_problem(data):
     """None if data is a JPEG the home screen is known to show: baseline,
     256x256 and at most 128 KiB, as Nintendo's own titles carry and as
-    switchbrew documents the control icon (unverified on this console: a
-    progressive or larger JPEG may or may not show). Else what is wrong."""
+    switchbrew documents the control icon. A progressive or larger JPEG may
+    not show. Else what is wrong."""
     if len(data) > ICON_MAX:
         return "%d bytes, more than the %d an icon may have" % (len(data), ICON_MAX)
     if data[:2] != b"\xff\xd8":

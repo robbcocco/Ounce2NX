@@ -7,7 +7,7 @@
  * A Switch 2 pass-through geometry shader only picks, for each primitive,
  * the viewports its copies go to (the viewport mask) and their layer. The
  * Switch 1 runs its translation as an ordinary geometry shader that copies
- * every triangle by hand, which costs about three times a plain draw.
+ * every triangle by hand, which costs far more than a plain draw.
  * Where both numbers come only from uniform buffers, they are the same for
  * every primitive of a draw: the replay works them out on the CPU and sends
  * the draw once for each viewport, with no geometry stage.

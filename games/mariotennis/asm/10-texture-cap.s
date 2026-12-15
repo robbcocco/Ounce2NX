@@ -13,8 +13,7 @@
 // (the object at nro0+0x175ec90's address, +0x50).
 //
 // The runtime's Texture size row leaves out larger levels after the
-// textures are made and gives most of their memory back, not all: at 512,
-// 1027 MiB were left out and 673 MiB given back. Here the
+// textures are made and gives most of their memory back, not all. Here the
 // levels above the cap leave the file before the game sees it.
 //
 // The getter's four calls for textures (nro0+0x11b63c0, +0x11b6a94 and
@@ -35,20 +34,15 @@
 // with a packaged layout, with two or more levels, in BC1 to BC5, BC7 or
 // ASTC, and its levels' sizes (block-linear, the layout's block height,
 // smaller for small levels) add up to its size, each level where the sum
-// puts it. Real Switch 2 BNTX files (3000 of another game's) all add up.
-// BC6H (HDR) and uncompressed textures keep their full size, as in Fast
-// Fusion.
+// puts it. Real Switch 2 BNTX files all add up. BC6H (HDR) and
+// uncompressed textures keep their full size, as in Fast Fusion.
 //
 // The cap is the row's: 128, 256 or 512 on the longest side, or Full (the
 // game's own code). The default is 512 colour: colour textures at 512, the
-// rest at 256 (512 alone: the look of the play setup's Texture size 512,
-// without the memory that setting cannot give back).
-// A run at 512 (with Texture size 512) left the runtime 95 MiB
-// of larger levels to leave out, against 310 to 900 MiB in earlier runs
-// of that length, and peaked at 2173 MiB of process memory, against 2400
-// to 2930. "256 colour" and
-// "512 colour" give the sRGB formats one step more. A texture 4:1 or
-// longer gets the cap on its shortest side, its longest side at most 1024.
+// rest at 256 (512 alone: the look of Texture size 512, without the memory
+// that row cannot give back). "256 colour" and "512 colour" give the sRGB
+// formats one step more. A texture 4:1 or longer gets the cap on its
+// shortest side, its longest side at most 1024.
 //
 // The calls come through a veneer the runtime adds (ldr:ro places nro0 far
 // from the cave), so x30 is the call site's return address: nro0's base is

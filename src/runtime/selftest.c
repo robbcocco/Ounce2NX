@@ -186,7 +186,7 @@ int o2n_selftest(char *err, size_t errsz)
         {"ldapr value", mem[3] == 42},
         {"scaled counter", mem[4] >= lo && mem[4] <= hi},
         {"gate answer (GetInfo 33)", mem[5] == 0 && mem[6] == 0x1000},
-        {"kernel call (GetInfo CoreMask)", mem[7] == 0 && mem[8] == cores},
+        {"kernel call (GetInfo CoreMask)", mem[7] == 0 && mem[8] == (cores & 7)},
     };
     int bad = 0;
     for (size_t k = 0; k < O2N_ARRAY_SIZE(checks); k++) {

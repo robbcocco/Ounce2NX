@@ -36,6 +36,9 @@ struct Settings
     std::string memory;
     std::string bestOfTwo;
     std::string fixPack;
+    // "off": the Games list hides experimental games (profiles still being
+    // made); anything else, empty included: it shows them (the default).
+    std::string experimental;
     // Downloaded checkouts whose code was confirmed: "<path>|<commit>".
     std::vector<std::string> trusted;
 };
@@ -89,6 +92,9 @@ struct Call
     // A background query's command line: logged only before the first
     // thing it prints (set by run()).
     std::shared_ptr<std::string> header;
+    // The checkout it runs from (set by run()): only that checkout's hello
+    // is kept while it is the one in use.
+    std::string repo;
 };
 // Runs one engine command in the background; its id for stop(). The
 // callbacks run on the UI thread, unless forgetViews() was called after the
@@ -110,6 +116,9 @@ void forgetViews();
 void shutdown();
 // The last "hello" line: checkout, commit, version, platform.
 const json::Value& hello();
+// Another checkout: its engine says hello again (the old one's runtime and
+// protocol must not show meanwhile).
+void forgetHello();
 // Its protocol's minor version (1.3: 3), -1 before the first hello: newer
 // commands are offered only by an engine that has them.
 int protocolMinor();

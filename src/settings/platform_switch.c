@@ -45,13 +45,12 @@ uint32_t o2n_ui_end_app(uint64_t pid)
 
 /* The home screen takes each title's icon and name from ns's application
    control cache, which keeps them across reinstalls of a title whose version
-   stays the same: every Ounce2NX build is version 0, and on a console
-   (2026-11-19) a new icon stayed hidden after Delete Software and a reboot,
-   while the same NSP under a fresh title ID showed it. Command 401 of
+   stays the same. Every Ounce2NX build is version 0, so a new icon stays
+   hidden even after Delete Software and a reboot. Command 401 of
    IApplicationManagerInterface (InvalidateAllApplicationControlCache, the
-   name from an emulator's ns tables) takes no arguments; every title's
-   control data is read again from storage. On the console (2026-11-19) the
-   new icon showed after it and a reboot. */
+   name from an emulator's ns tables) takes no arguments: every title's
+   control data is read again from storage, and the new icon shows after a
+   reboot. */
 uint32_t o2n_ui_icon_compare(uint64_t tid, O2nUiIcon *out)
 {
     memset(out, 0, sizeof(*out));

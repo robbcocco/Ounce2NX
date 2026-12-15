@@ -75,8 +75,14 @@ bool o2n_logfile_open(const char *path)
     return g_file != NULL;
 }
 
+/* The supervisor's, or the boot and run watchdogs' when the supervisor is
+   stuck: one at a time (a pump already running is not waited for). */
 void o2n_logfile_pump(void)
 {
+    static int busy;
+    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+        return;
+    }
     uint64_t dropped = o2n_log_dropped();
     if (dropped != g_dropped_seen) {
         char line[96];
@@ -90,6 +96,7 @@ void o2n_logfile_pump(void)
         fflush(g_file);
         fsync(fileno(g_file));
     }
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
 }
 
 void o2n_logfile_close(void)

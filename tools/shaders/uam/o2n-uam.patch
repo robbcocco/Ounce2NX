@@ -2134,7 +2134,7 @@ index ff4be26..a83eb46 100644
        case ir_binop_nequal:  new_op = ir_binop_equal;   break;
        case ir_binop_all_equal:   new_op = ir_binop_any_nequal;  break;
 diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
-index 8ee1094..da4ef79 100644
+index 8ee1094..871a0a4 100644
 --- a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 +++ b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
 @@ -32,6 +32,8 @@
@@ -2478,7 +2478,7 @@ index 8ee1094..da4ef79 100644
                 }
              }
           }
-@@ -7258,6 +7343,19 @@ get_mesa_program_tgsi(struct gl_context *ctx,
+@@ -7258,6 +7343,37 @@ get_mesa_program_tgsi(struct gl_context *ctx,
  
     v->renumber_registers();
  
@@ -2488,6 +2488,24 @@ index 8ee1094..da4ef79 100644
 +      unsigned long temps = v->next_temp;
 +      for (unsigned i = 0; i < v->next_array; i++)
 +         temps += v->array_sizes[i];
++      /* uam skips merging temporaries by live range (skip_merge_registers above: the backend builds SSA values from
++         the temporaries anyway), so every value keeps a temporary of its own. A shader with more than the indexes
++         hold gets Mesa's merge, the passes a driver without the skip runs; every other shader is compiled as
++         before. */
++      if (temps + 64 > 65536) {
++         v->split_arrays();
++         v->copy_propagate();
++         while (v->eliminate_dead_code());
++
++         v->merge_registers();
++         v->copy_propagate();
++         while (v->eliminate_dead_code());
++
++         v->renumber_registers();
++         temps = v->next_temp;
++         for (unsigned i = 0; i < v->next_array; i++)
++            temps += v->array_sizes[i];
++      }
 +      if (temps + 64 > 65536 || v->num_immediates > 32767) {
 +         fprintf(stderr, "error: the shader needs %lu temporaries and %u immediates; TGSI indexes at most 65472 "
 +                 "and 32767\n", temps, v->num_immediates);
@@ -2498,6 +2516,42 @@ index 8ee1094..da4ef79 100644
     /* Write the END instruction. */
     v->emit_asm(NULL, TGSI_OPCODE_END);
  
+diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi_temprename.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi_temprename.cpp
+index 210c25e..1cb7fdf 100644
+--- a/mesa-imported/state_tracker/st_glsl_to_tgsi_temprename.cpp
++++ b/mesa-imported/state_tracker/st_glsl_to_tgsi_temprename.cpp
+@@ -1130,11 +1130,14 @@ get_temp_registers_required_live_ranges(void *mem_ctx, exec_list *instructions,
+    int switch_id = 0;
+    bool is_at_end = false;
+    int n_scopes = 1;
++   bool has_sub = false;
+ 
+    /* Count scopes to allocate the needed space without the need for
+     * re-allocation
+     */
+    foreach_in_list(glsl_to_tgsi_instruction, inst, instructions) {
++      if (inst->op == TGSI_OPCODE_CAL || inst->op == TGSI_OPCODE_BGNSUB)
++         has_sub = true;
+       if (inst->op == TGSI_OPCODE_BGNLOOP ||
+           inst->op == TGSI_OPCODE_SWITCH ||
+           inst->op == TGSI_OPCODE_CASE ||
+@@ -1257,8 +1260,15 @@ get_temp_registers_required_live_ranges(void *mem_ctx, exec_list *instructions,
+          }
+          break;
+       }
+-      case TGSI_OPCODE_CAL:
+       case TGSI_OPCODE_RET:
++         /* Ounce2NX change: in a program without subroutines (GLSL inlines
++          * every function) RET only ends the thread early, so each real path
++          * is a prefix of the order the ranges follow: it reads and writes
++          * nothing and needs no bail-out. */
++         if (!has_sub)
++            break;
++         /* fallthrough */
++      case TGSI_OPCODE_CAL:
+          /* These opcodes are not supported and if a subroutine would
+ 	  * be called in a shader, then the live_range tracking would have
+           * to follow that call to see which registers are used there.
 diff --git a/meson.build b/meson.build
 index 1486cbc..f33f7be 100644
 --- a/meson.build
@@ -2528,6 +2582,200 @@ index 1486cbc..f33f7be 100644
 +	dependencies: jemalloc_dep,
  	install: true,
  )
+diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
+index 7ce5809..19e5567 100644
+--- a/source/compiler_iface.cpp
++++ b/source/compiler_iface.cpp
+@@ -202,7 +202,7 @@ nvc0_program_assign_varying_slots(struct nv50_ir_prog_info *info)
+ 
+ DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel) :
+ 	m_stage{stage}, m_glsl{}, m_tgsi{}, m_tgsiNumTokens{}, m_info{}, m_code{}, m_codeSize{},
+-	m_nvsh{}, m_dkph{}
++	m_nvsh{}, m_dkph{}, m_fastGs{}, m_hasOmap{}, m_omap{}
+ {
+ 	m_nvsh.version = 3;
+ 	m_nvsh.sass_version = 3;
+@@ -289,8 +289,87 @@ DekoCompiler::~DekoCompiler()
+ 	glsl_frontend_exit();
+ }
+ 
++// Ounce2NX change: whether a line of the source is "#pragma <name>" (spaces
++// allowed around '#' and after the name). Mesa ignores pragmas it does not
++// know, so the line only tells uam something.
++static bool line_is_pragma(const char* q, const char* name)
++{
++	size_t n = strlen(name);
++	while (*q == ' ' || *q == '\t') q ++;
++	if (*q ++ != '#') return false;
++	while (*q == ' ' || *q == '\t') q ++;
++	if (strncmp(q, "pragma", 6) != 0 || (q[6] != ' ' && q[6] != '\t')) return false;
++	q += 6;
++	while (*q == ' ' || *q == '\t') q ++;
++	if (strncmp(q, name, n) != 0) return false;
++	q += n;
++	while (*q == ' ' || *q == '\t' || *q == '\r') q ++;
++	return *q == '\n' || *q == '\0';
++}
++
++static bool has_pragma(const char* src, const char* name)
++{
++	for (const char* p = src; p; )
++	{
++		if (line_is_pragma(p, name)) return true;
++		p = strchr(p, '\n');
++		if (p) p ++;
++	}
++	return false;
++}
++
++// Ounce2NX change: the value of a line "#pragma <name> <hex>" (0x optional),
++// if the source has one.
++static bool pragma_hex(const char* src, const char* name, uint32_t* value)
++{
++	size_t n = strlen(name);
++	for (const char* p = src; p; )
++	{
++		const char* q = p;
++		while (*q == ' ' || *q == '\t') q ++;
++		if (*q ++ == '#')
++		{
++			while (*q == ' ' || *q == '\t') q ++;
++			if (strncmp(q, "pragma", 6) == 0 && (q[6] == ' ' || q[6] == '\t'))
++			{
++				q += 6;
++				while (*q == ' ' || *q == '\t') q ++;
++				if (strncmp(q, name, n) == 0 && (q[n] == ' ' || q[n] == '\t'))
++				{
++					char* end;
++					unsigned long v = strtoul(q + n, &end, 16);
++					while (*end == ' ' || *end == '\t' || *end == '\r') end ++;
++					if (end != q + n && (*end == '\n' || *end == '\0'))
++					{
++						*value = (uint32_t)v;
++						return true;
++					}
++				}
++			}
++		}
++		p = strchr(p, '\n');
++		if (p) p ++;
++	}
++	return false;
++}
++
+ bool DekoCompiler::CompileGlsl(const char* glsl)
+ {
++	m_omap = 0;
++	m_hasOmap = m_stage == pipeline_stage_fragment && pragma_hex(glsl, "o2n_omap", &m_omap);
++
++	// Ounce2NX change: a pass-through ("fast") geometry shader, as the
++	// offline translator writes one for a Switch 2 shader of that kind
++	// (GenerateHeaders). It must not emit vertices: the GPU forwards each
++	// input primitive with its vertices' attributes, and the shader only
++	// writes per-primitive values (the viewport mask, which can drop it).
++	m_fastGs = m_stage == pipeline_stage_geometry && has_pragma(glsl, "o2n_gs_passthrough");
++	if (m_fastGs && strstr(glsl, "EmitVertex"))
++	{
++		fprintf(stderr, "error: a pass-through geometry shader (#pragma o2n_gs_passthrough) emits vertices\n");
++		return false;
++	}
++
+ 	m_glsl = glsl_program_create(glsl, m_stage);
+ 	if (!m_glsl) return false;
+ 
+@@ -432,9 +511,24 @@ void DekoCompiler::GenerateHeaders()
+ 
+ 			// Generate output map (Omap)
+ 			//-----------------------------------------------------------------
++			// Ounce2NX change: "#pragma o2n_omap <hex>" (the offline
++			// translator's, from the Switch 2 shader's header) lists the
++			// components of each colour target the shader writes; the GPU
++			// leaves the others of the target as they are (a G-buffer pass
++			// that writes only some channels of a target). TGSI cannot tell:
++			// glsl_to_tgsi copies each output from a temporary with all four
++			// components, so without the map the GPU wrote whatever the
++			// unwritten registers held. Registers stay four per target
++			// (nvc0_fp_assign_output_slots), so a target the map leaves out
++			// keeps all four: dropping it would move the registers of the
++			// targets after it.
+ 			for (unsigned i = 0; i < m_info.numOutputs; i ++)
+ 				if (m_info.out[i].sn == TGSI_SEMANTIC_COLOR)
+-					m_nvsh.SetPsOmapTarget(m_info.out[i].si, 0xf);
++				{
++					unsigned si = m_info.out[i].si;
++					unsigned mask = m_hasOmap && si < 8 ? (m_omap >> (4*si)) & 0xf : 0;
++					m_nvsh.SetPsOmapTarget(si, mask ? mask : 0xf);
++				}
+ 
+ 			// There are no "regular" attachments, but the shader still needs to be
+ 			// executed. It seems like it wants to think that it has some color
+@@ -557,6 +651,21 @@ void DekoCompiler::GenerateHeaders()
+ 							break;
+ 					}
+ 
++					// Ounce2NX change: a pass-through ("fast") geometry shader
++					// (CompileGlsl): header bit 24, one thread and one output
++					// vertex per primitive, a triangle strip and no stream
++					// mask, as in the header of a Switch 2 pass-through shader
++					// (one title's triangle culling shader). Its attribute
++					// skip mask is set below.
++					if (m_fastGs)
++					{
++						m_nvsh.is_fast_gs         = 1;
++						m_nvsh.thr_per_input_prim = 1;
++						m_nvsh.max_out_vtx_cnt    = 1;
++						m_nvsh.output_topology    = NvOutputTopology_TriangleStrip;
++						m_nvsh.stream_out_mask    = 0;
++					}
++
+ 					m_dkph.geom.flag_47c = m_info.io.layer_viewport_relative;
+ 					break;
+ 				}
+@@ -618,6 +727,24 @@ void DekoCompiler::GenerateHeaders()
+ 					}
+ 				}
+ 			}
++
++			// Ounce2NX change: a pass-through geometry shader's attribute
++			// skip mask, one bit per attribute word (address / 4) of
++			// 0x000..0x3ff. deko3d sends it with the program (3D method
++			// 0x490, register 0x1240: NVIDIA's
++			// SET_POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK), as the Switch 1 NVN
++			// driver sends the table of a program's control section. All 0:
++			// the GPU forwards every word of the stage before. That is the
++			// table in the control section of every Switch 2 pass-through
++			// shader seen, also of those that write the viewport mask or
++			// the layer. A bit is not set for a word the shader writes
++			// itself: with the viewport mask's bit set, a Switch 1 ignored
++			// the mask the shader wrote (the runtime's boot GPU bench).
++			if (m_fastGs)
++			{
++				m_dkph.geom.has_table_490 = true;
++				memset(m_dkph.geom.table_490, 0, sizeof(m_dkph.geom.table_490));
++			}
+ 		}
+ 	}
+ }
+diff --git a/source/compiler_iface.h b/source/compiler_iface.h
+index 63e1042..aa1abeb 100644
+--- a/source/compiler_iface.h
++++ b/source/compiler_iface.h
+@@ -30,6 +30,15 @@ class DekoCompiler
+ 	NvShaderHeader m_nvsh;
+ 	DkshProgramHeader m_dkph;
+ 
++	// Ounce2NX change: a geometry shader whose GLSL has the line
++	// "#pragma o2n_gs_passthrough" is a pass-through ("fast") one.
++	bool m_fastGs;
++	// Ounce2NX change: a pixel shader whose GLSL has the line
++	// "#pragma o2n_omap <hex>": the colour components it writes, 4 bits per
++	// target (the Switch 2 header's output map).
++	bool m_hasOmap;
++	uint32_t m_omap;
++
+ 	void RetrieveAndPadCode();
+ 	void GenerateHeaders();
+ 
 diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
 index 5e940ca..ecd260c 100644
 --- a/source/glsl_frontend.cpp

@@ -27,6 +27,11 @@ Where the shaders are looked for:
   - every RomFS file: GLSLC outputs and BNSH files in the file, after zstd
     decompression (magic 28 b5 2f fd) or Koei Tecmo's chunked zlib; SARC
     archives store members uncompressed, so their BNSH files are found too;
+  - agl's shader archives (.sharcb, magic BAHS: the agl and gsys resource
+    packs of Nintendo's engine) and agl's NDSR pack (its dynamic
+    super-resolution upscaler), loose or as SARC members; sead's primitive
+    drawer (primitive_drawer_nvn2_shader.bin): four offsets, then the two
+    control sections and code areas;
   - Koei Tecmo RDB data (.fdata / .rdb files: PDRK and IDRK entries): the
     G2S containers and system resources in the entries;
   - LINKDATA archives (LD_*.BIN beside LI_*.IDX, DATA1.bin beside DATA0.bin,
@@ -322,8 +327,236 @@ def bnsh_shaders(d, base, label, found):
         found.program(taken)
 
 
+# --- agl and sead (Nintendo's engine) -------------------------------------------
+
+def sarc_members(d):
+    """(name, data) of each member of a SARC archive: the header (+6 byte-order
+    mark, +0xc data start), SFAT (+6 count, 16-byte entries: hash, name
+    attribute, start, end), SFNT (the names), then the data. [] when a part
+    does not fit."""
+    if len(d) < 0x14 or d[:4] != b"SARC":
+        return []
+    order = {b"\xff\xfe": "<", b"\xfe\xff": ">"}.get(bytes(d[6:8]))
+    if order is None:
+        return []
+    hl, _, _, doff = struct.unpack_from(order + "HHII", d, 4)
+    if hl + 12 > len(d):
+        return []
+    n = struct.unpack_from(order + "H", d, hl + 6)[0]
+    names = hl + 12 + 16 * n + 8
+    if not names <= doff <= len(d):
+        return []
+    out = []
+    for i in range(n):
+        _, attr, a, b = struct.unpack_from(order + "IIII", d, hl + 12 + 16 * i)
+        if not a <= b <= len(d) - doff:
+            return []
+        if attr >> 24:
+            o = names + (attr & 0xFFFFFF) * 4
+            z = d.find(b"\0", o)
+            nm = bytes(d[o:z if z >= 0 else len(d)]).decode("utf-8", "replace")
+        else:
+            nm = "#%d" % i
+        out.append((nm, d[doff + a:doff + b]))
+    return out
+
+
+def bahs_records(d, region, entries):
+    """The binary array of a BAHS file, as [(entry offset, kind)], or None
+    when it does not read back. It ends right before the first entry's record:
+    u32 byte size, u32 count, then per binary {u32 record size, u32 kind
+    (0 vertex, 1 fragment, 3 compute), two u32, the 16-byte entry}. A stray
+    scan match or two (1 % in large arrays) may be no record."""
+    if not entries:
+        return None
+    arr = min(entries) - 0x18
+    if arr < 0x20:
+        return None
+    asz, acnt = struct.unpack_from("<II", d, arr)
+    end = arr + asz
+    strays = max(1, len(entries) // 100)
+    if not acnt or end > region or acnt < len(entries) - strays:
+        return None
+    o, recs = arr + 8, []
+    for _ in range(acnt):
+        if o + 0x20 > end:
+            return None
+        rs, kind = struct.unpack_from("<II", d, o)
+        if rs < 0x20:
+            return None
+        recs.append((o + 0x10, kind))
+        o += rs
+    if o != end or len(entries - {a for a, _ in recs}) > strays:
+        return None
+    return recs, end
+
+
+def bahs_programs(d, recs, o):
+    """The programs after a BAHS binary array: u32 byte size, u32 count, then
+    per program {u32 record size, u32 name length, u32 stage mask, u32 index
+    of its first binary, ...}. [(first, end)] binary ranges, or [] when the
+    array does not read back."""
+    if o + 8 > len(d):
+        return []
+    psz, pcnt = struct.unpack_from("<II", d, o)
+    if o + psz > len(d) or not pcnt:
+        return []
+    q, bases = o + 8, []
+    for _ in range(pcnt):
+        if q + 16 > o + psz:
+            return []
+        rs, _nl, _mask, base = struct.unpack_from("<IIII", d, q)
+        if rs < 16 or base > len(recs) or (bases and base < bases[-1]):
+            return []
+        bases.append(base)
+        q += rs
+    if q != o + psz:
+        return []
+    bases.append(len(recs))
+    return list(zip(bases, bases[1:]))
+
+
+def bahs_shaders(d, label, found):
+    """agl's shader archive (.sharcb, magic BAHS): +0x18 code region length,
+    +0x1c its start. Each binary has a 16-byte entry in the table area: {u32
+    code offset in the code region (0x100-aligned), u32 0, u32 control length,
+    s32 control offset from the entry}. Control sections are shared between
+    programs, so a shader is its entry, never a control section with the code
+    near it. An NVN2 control section's +0x38..+0x47 can read as an entry, so an
+    entry inside a control section's first 0x48 bytes does not count. A
+    program's n-th vertex and n-th fragment binary are one program for the
+    translator. Ported from nxnative's shader extractor (bahs_shaders)."""
+    if len(d) < 0x20:
+        return
+    rsz, region = struct.unpack_from("<II", d, 0x18)
+    if region < 0x20 or region + rsz > len(d):
+        found.skipped["agl shader archive with its code region outside the file"] += 1
+        return
+    cand = {}
+    for a in range(0, region - 16, 4):
+        off, z, csz, rel = struct.unpack_from("<IIIi", d, a)
+        c = a + rel
+        if z or off % 0x100 or not KEY_CTL <= csz < 0x10000 or c < 0 or c + csz > region:
+            continue
+        ctl = d[c:c + csz]
+        if not nvn2_ctl(ctl):
+            continue
+        n = struct.unpack_from("<I", ctl, 0x44)[0]
+        if off + n > rsz:
+            continue
+        code = d[region + off:region + off + n]
+        if nvn2_stage(ctl, code) is None:
+            continue
+        cand[a] = (c, ctl, code)
+    spans = [(c, c + KEY_CTL) for c, _, _ in cand.values()]
+    entries = {a for a in cand if not any(lo <= a < hi for lo, hi in spans)}
+    array = bahs_records(d, region, entries)
+    progs = []
+    if array is not None:
+        recs, end = array
+        entries &= {a for a, _ in recs}
+        progs = [(recs, r) for r in bahs_programs(d, recs, end)]
+    taken = {a: found.add("%s#BAHS@%#x" % (label, a), cand[a][1], cand[a][2])
+             for a in sorted(entries)}
+    for recs, (first, last) in progs:
+        var = collections.defaultdict(list)
+        seen = [0, 0]
+        for a, kind in recs[first:last]:
+            if kind > 1:
+                continue
+            if taken.get(a):
+                var[seen[kind]].append(taken[a])
+            seen[kind] += 1
+        for stages in var.values():
+            found.program(stages)
+
+
+def ndsr_shaders(d, label, found):
+    """agl's NDSR pack (agl_ndsr.pck: the dynamic super-resolution upscaler
+    that writes the frame's output): 'NDSR', then 16-byte records up to a zero
+    one: u32 control section offset, u32 control length << 4 | type, u32 code
+    area offset, u32 code length / 16 << 8 | type. A record whose first word
+    points at an NVN2 control section is a shader (a vertex record is followed
+    by its pixel record); the others hold constant data and are 8 bytes. The
+    records start at +0x10 or +0x14: where the first ones point at control
+    sections. Ported from nxnative's shader extractor (ndsr_shaders)."""
+    if d[:4] != b"NDSR" or len(d) < 0x20:
+        return
+
+    def ctl_at(c):
+        return c + KEY_CTL <= len(d) and nvn2_ctl(d[c:c + KEY_CTL])
+
+    def hits(o):
+        count = min(16, (len(d) - o) // 16)
+        return sum(1 for i in range(count) if ctl_at(struct.unpack_from("<I", d, o + 16 * i)[0]))
+
+    o = max((0x10, 0x14), key=hits)
+    vs = None
+    while o + 16 <= len(d):
+        c, cl, k, t = struct.unpack_from("<4I", d, o)
+        if not (c or cl or k or t):
+            break
+        if not ctl_at(c):
+            o += 8
+            continue
+        o += 16
+        ctl = d[c:c + max(cl >> 4, KEY_CTL)]
+        n = struct.unpack_from("<I", ctl, 0x44)[0]
+        code = d[k:k + n]
+        st = nvn2_stage(ctl, code) if len(code) == n else None
+        if st is None:
+            found.skipped["NDSR record with a code area outside the pack"] += 1
+            continue
+        got = found.add("%s#NDSR@%#x" % (label, c), ctl, code)
+        if st == "vs":
+            vs = got
+        elif st == "ps" and vs:
+            found.program([vs, got])
+            vs = None
+
+
+def sead_prim_shaders(d, label, found):
+    """sead's primitive drawer for NVN2 (primitive_drawer_nvn2_shader.bin):
+    four u32 offsets (vertex control section, pixel control section, vertex
+    code area, pixel code area); each control section names its own length
+    (+0x30) and its code area's (+0x44). True when d is one; then both
+    shaders are taken, as one program. Ported from nxnative's shader
+    extractor (sead_prim_shaders)."""
+    if len(d) < 0x10:
+        return False
+    offs = struct.unpack_from("<4I", d, 0)
+    shaders = []
+    for st, c, k in (("vs", offs[0], offs[2]), ("ps", offs[1], offs[3])):
+        if not (0x10 <= c and c + KEY_CTL <= len(d) and nvn2_ctl(d[c:c + KEY_CTL])):
+            return False
+        own = struct.unpack_from("<I", d, c + 0x30)[0]
+        ctl = d[c:c + max(own, KEY_CTL)]
+        n = struct.unpack_from("<I", ctl, 0x44)[0]
+        code = d[k:k + n]
+        if len(code) != n or nvn2_stage(ctl, code) != st:
+            return False
+        shaders.append(("%s#SEADPRIM@%#x" % (label, c), ctl, code))
+    found.program([found.add(*sh) for sh in shaders])
+    return True
+
+
 def scan_blob(d, label, found):
-    """GLSLC outputs and BNSH files anywhere in d."""
+    """GLSLC outputs and BNSH files anywhere in d; agl's and sead's
+    containers as the file or as SARC members."""
+    if d[:4] == b"BAHS":
+        bahs_shaders(d, label, found)
+        return
+    if d[:4] == b"NDSR":
+        ndsr_shaders(d, label, found)
+        return
+    if d[:4] == b"SARC":
+        for nm, m in sarc_members(d):
+            if m[:4] == b"BAHS":
+                bahs_shaders(m, "%s/%s" % (label, nm), found)
+            elif m[:4] == b"NDSR":
+                ndsr_shaders(m, "%s/%s" % (label, nm), found)
+    elif sead_prim_shaders(d, label, found):
+        return
     # find, not "in": on a file mapped with mmap, "in" compares single bytes
     # and never matches the 4-byte magic.
     if d.find(GLSLC_MAGIC) >= 0:
@@ -513,7 +746,7 @@ def scan_file(job):
     except Exception as e:
         # The pool hands a worker's exception back pickled. Some cannot be
         # (lz4's LZ4BlockError: its module "_block" does not import), and a
-        # PicklingError took the real error's place (a WSL2 run, 12-03).
+        # PicklingError would take the real error's place.
         raise RuntimeError("%s: %s" % (label, e)) from None
     finally:
         found.close()

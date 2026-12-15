@@ -618,7 +618,7 @@ static bool up_selftest(void)
     /* Untouched first, then the window's rows from the last row (both),
        then one of the two alone. FSR 1 needs the edge check too: in the
        quadrants, a wrong fragment orientation in EASU and again in RCAS
-       can cancel out (shown on the PC); in its result alone, it cannot. */
+       can cancel out; in its result alone, it cannot. */
     static const bool k_try[4][2] = {{false, false}, {true, true}, {true, false}, {false, true}};
     uint32_t bad[4] = {0}, first[4] = {0}, eoff[4] = {0}, eworst = 0, last = 0;
     /* The FXAA check's wrong and blended texels, the last time it ran. */

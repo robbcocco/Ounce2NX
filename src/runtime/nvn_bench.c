@@ -22,6 +22,14 @@
  *    and to 1 with the viewport mask written by the vertex shader and no
  *    geometry shader; after the timing, the pixels drawn in each quarter
  *    show whether both 4-viewport ways reached all 4 viewports;
+ *  - with gpu_passthrough_test (a profile key, default off): the same draws
+ *    through a hardware pass-through geometry shader (uam's "#pragma
+ *    o2n_gs_passthrough"), to 1 viewport, with 1 input and with 3 inputs
+ *    and 2 outputs (the GPU forwards them), and one that drops the triangles
+ *    of the left half (viewport mask 0): as built, and with the shader's
+ *    attribute skip mask written by hand, all 0 and with the bit of the
+ *    viewport mask's word; after the timing, the pictures are compared with
+ *    the same draws without a geometry shader;
  *  - what shared vertices change: the same number of triangles in strip
  *    order (each shares two vertices with the one before: about one vertex
  *    shader run a triangle, as in a game's meshes), with their own vertices
@@ -72,6 +80,8 @@
 #include "o2n/log.h"
 
 #include "benchconst_fsh_dksh.h"
+#include "benchfastcull_gsh_dksh.h"
+#include "benchfastgs_gsh_dksh.h"
 #include "benchfetchbuf_csh_dksh.h"
 #include "benchfetchrow_csh_dksh.h"
 #include "benchfat1_vsh_dksh.h"
@@ -158,6 +168,13 @@ _Static_assert(BENCH_TRI >= BENCH_IDX16 + 6 && BENCH_TRI + 3 * sizeof(Vertex) <=
    viewport index to the layer. deko3d writes it from a geometry shader's
    header when it binds one, and 0 when a bind leaves the stage empty. */
 #define M_LAYER_BY_VIEWPORT 0x47cu
+/* GPU registers 0x490 to 0x497 (NVIDIA's
+   SET_POST_VTG_SHADER_ATTRIBUTE_SKIP_MASK): a pass-through geometry
+   shader's attribute skip mask, one bit per attribute word (address / 4).
+   deko3d writes it from the shader's header when it binds one. The viewport
+   mask is attribute word 232 (address 0x3a0). */
+#define M_SKIP_MASK 0x490u
+#define VIEWPORT_MASK_WORD 232u
 /* third_party/deko3d (o2n-deko3d-zcull.patch): one 3D engine method. */
 void o2nCmdBufSetMethod3D(DkCmdBuf obj, uint32_t method, uint32_t value);
 
@@ -199,6 +216,11 @@ enum {
     B_LAYER_REG4, /* the first batch that writes the layer register */
     B_LAYER_GRID_REG4,
     B_LAYER_MASK4, /* the first batch that writes register 0x47c */
+    B_VERTS_FAST,  /* the first gpu_passthrough_test batch */
+    B_VERTS_FAST_ATTR,
+    B_VERTS_FAST_CULL,
+    B_VERTS_FAST_CULL_SKIP0,
+    B_VERTS_FAST_CULL_SKIPVM,
     B_COUNT
 };
 
@@ -224,6 +246,8 @@ enum {
     SH_GS4_GSH,
     SH_GSL4_GSH,
     SH_MASK4_VSH,
+    SH_FAST_GSH,
+    SH_FASTCULL_GSH,
     SH_MASK1_VSH,
     SH_MASKL4_VSH,
     SH_COUNT
@@ -233,6 +257,9 @@ enum { L_THIN3, L_THIN1, L_FAT3, L_FAT11 }; /* vertex layouts: attributes, strid
    vertex of their own for every corner; V_GRID: the same triangles' shared
    vertices, drawn with their index list. */
 enum { V_TRI, V_DEGEN, V_SPREAD, V_FAT, V_STRIP, V_GRID };
+/* A pass-through geometry shader's skip mask by hand: all 0, or the bit of
+   the viewport mask's word alone. */
+enum { SKIP_AS_BUILT, SKIP_ZERO, SKIP_VIEWPORT_MASK };
 
 typedef struct {
     const char *name;
@@ -244,6 +271,8 @@ typedef struct {
                        the layer register */
     uint8_t vprel;  /* the layer relative to the viewport by register 0x47c, set
                        after the shader bind and put back after the draw */
+    uint8_t skip;   /* SKIP_*: the skip mask (registers 0x490 to 0x497) written
+                       after the shader bind, and all 0 after the draw */
 } Batch;
 
 static const Batch k_batch[B_COUNT] = {
@@ -289,6 +318,25 @@ static const Batch k_batch[B_COUNT] = {
     [B_VERTS_MASK4] = {"two-pixel triangles, 1 input, viewport mask from the vertex shader, "
                        "4 viewports",
                        SH_MASK4_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD, 0, 1},
+    [B_VERTS_FAST] = {"two-pixel triangles, 1 input, hardware pass-through geometry shader, "
+                      "1 viewport",
+                      SH_POS_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD, SH_FAST_GSH + 1, 0},
+    [B_VERTS_FAST_ATTR] = {"two-pixel triangles, 3 inputs, 2 outputs, hardware pass-through "
+                           "geometry shader, 1 viewport",
+                           SH_VSH, SH_FSH, L_THIN3, V_SPREAD, SH_FAST_GSH + 1, 0},
+    [B_VERTS_FAST_CULL] = {"two-pixel triangles, 1 input, hardware pass-through geometry "
+                           "shader dropping the left half",
+                           SH_POS_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD, SH_FASTCULL_GSH + 1, 0},
+    [B_VERTS_FAST_CULL_SKIP0] = {"two-pixel triangles, 1 input, hardware pass-through geometry "
+                                 "shader dropping the left half, skip mask 0 by hand",
+                                 SH_POS_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD,
+                                 SH_FASTCULL_GSH + 1, .skip = SKIP_ZERO},
+    /* The skip bit of the viewport mask's word. The names stay short: a
+       timing line with one is a single log line. */
+    [B_VERTS_FAST_CULL_SKIPVM] = {"two-pixel triangles, 1 input, hardware pass-through "
+                                  "geometry shader dropping the left half, skip bit by hand",
+                                  SH_POS_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD,
+                                  SH_FASTCULL_GSH + 1, .skip = SKIP_VIEWPORT_MASK},
     [B_VERTS_MASK1] = {"two-pixel triangles, 1 input, viewport mask from the vertex shader, "
                        "1 viewport",
                        SH_MASK1_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD, 0, 0},
@@ -317,6 +365,60 @@ static const Batch k_batch[B_COUNT] = {
                        "vertex shader, layer by viewport set by hand",
                        SH_MASKL4_VSH, SH_CONST_FSH, L_THIN1, V_SPREAD, 0, 1, 1, 0, 1},
 };
+
+/* gpu_passthrough_test (boot): the B_VERTS_FAST batches run. */
+static bool g_pt_test;
+
+void o2n_nvn_set_passthrough_test(bool on)
+{
+    g_pt_test = on;
+}
+
+bool o2n_nvn_passthrough_test(void)
+{
+    return g_pt_test;
+}
+
+/* Whether a DKSH module's program is a hardware pass-through geometry
+   shader: header word 0 bit 24 at its entry point (control section first,
+   code after it; the program header's entry point at +4). */
+static bool fast_gs_module(const uint8_t *d, uint32_t size)
+{
+    uint32_t h[6], entry, w0;
+    if (size < sizeof(h)) {
+        return false;
+    }
+    memcpy(h, d, sizeof(h));
+    if ((uint64_t)h[4] + 8 > h[2] || h[2] > size) {
+        return false;
+    }
+    memcpy(&entry, d + h[4] + 4, sizeof(entry));
+    if ((uint64_t)h[2] + entry + 4 > size) {
+        return false;
+    }
+    memcpy(&w0, d + h[2] + entry, sizeof(w0));
+    return (w0 >> 24) & 1;
+}
+
+/* Whether a DKSH geometry module's own attribute skip mask has a bit set
+   (its program header: +25 the module has a mask, +28 its 8 words). */
+static bool skip_mask_bits(const uint8_t *d, uint32_t size)
+{
+    uint32_t h[6], w[8], any = 0;
+    if (size < sizeof(h)) {
+        return false;
+    }
+    memcpy(h, d, sizeof(h));
+    if ((uint64_t)h[4] + 28 + sizeof(w) > h[2] || h[2] > size || !d[h[4] + 25]) {
+        return false;
+    }
+    memcpy(w, d + h[4] + 28, sizeof(w));
+    for (unsigned i = 0; i < 8; i++) {
+        any |= w[i];
+    }
+    return any != 0;
+}
+
 
 typedef struct {
     DkMemBlock code, data, ts, img, zimg, cmd;
@@ -419,6 +521,16 @@ static void bench_clear_layers(const Bench *b)
     dkCmdBufClearDepthStencil(b->cb, true, 1.0f, 0, 0);
 }
 
+/* Writes a pass-through geometry shader's attribute skip mask: all 0, or
+   the bit of the viewport mask's word alone. */
+static void bench_skip_mask(DkCmdBuf cb, bool viewport_mask)
+{
+    for (uint32_t i = 0; i < 8; i++) {
+        const bool bit = viewport_mask && i == VIEWPORT_MASK_WORD / 32u;
+        o2nCmdBufSetMethod3D(cb, M_SKIP_MASK + i, bit ? 1u << (VIEWPORT_MASK_WORD % 32u) : 0u);
+    }
+}
+
 /* Every state the batch's draws need but the target. */
 static void bench_draw_state(const Bench *b, unsigned t)
 {
@@ -448,6 +560,10 @@ static void bench_draw_state(const Bench *b, unsigned t)
     if (k->vprel) {
         /* After the bind: a bind with no geometry shader writes 0 there. */
         o2nCmdBufSetMethod3D(cb, M_LAYER_BY_VIEWPORT, 1);
+    }
+    if (k->skip) {
+        /* After the bind: it writes the shader's own mask there. */
+        bench_skip_mask(cb, k->skip == SKIP_VIEWPORT_MASK);
     }
 }
 
@@ -520,6 +636,9 @@ static void bench_body(const Bench *b, unsigned t)
         }
         if (k->vprel) {
             o2nCmdBufSetMethod3D(cb, M_LAYER_BY_VIEWPORT, 0);
+        }
+        if (k->skip) {
+            bench_skip_mask(cb, false);
         }
         return;
     }
@@ -674,15 +793,15 @@ static void fill(uint8_t *p)
 
 /* --- texel fetches -------------------------------------------------------------
  *
- * Shaders translated before texel buffer fetches read texel buffers longer
- * than 16384 texels as 2D rows of a pitch-linear image ((i & 0x3FFF,
- * i >> 14), TLDS); now they read them as texel buffers (TLD). The same light
- * loop both ways over the same memory (benchfetch*_csh.glsl): FB_N entries of
- * a 32-bit index list, FB_N texels of RGBA32F light data (two a light), 64
- * entries a lane. Lanes of a group read the same entries (a tile's light
- * list, as a lighting pass does) or entries FB_SPREAD apart. Each dispatch is
- * timed between full barriers, twice, the second time counting; the outputs of
- * the two ways must be equal (the values are exact in single precision). */
+ * A texel buffer longer than 16384 texels can be read as a texel buffer
+ * (TLD) or as 2D rows of a pitch-linear image ((i & 0x3FFF, i >> 14),
+ * TLDS). The same light loop both ways over the same memory
+ * (benchfetch*_csh.glsl): FB_N entries of a 32-bit index list, FB_N texels
+ * of RGBA32F light data (two a light), 64 entries a lane. Lanes of a group
+ * read the same entries (a tile's light list, as a lighting pass does) or
+ * entries FB_SPREAD apart. Each dispatch is timed between full barriers,
+ * twice, the second time counting; the outputs of the two ways must be
+ * equal (the values are exact in single precision). */
 
 #define FB_N 65536u
 #define FB_ROW 16384u
@@ -852,16 +971,36 @@ static void fetch_bench(DkDevice dev)
         }
         bool same = !memcmp(d + FB_OUTS + sp * 2u * FB_OUT, d + FB_OUTS + (sp * 2u + 1u) * FB_OUT,
                             FB_OUT);
+        /* Which way read right: every 61st lane against the loop on the CPU
+           (exact: the values are multiples of 1/256, the sums need 22 bits). */
+        uint32_t wrong[2] = {0, 0}, checked = 0;
+        for (uint32_t gid = 0; gid < FB_GROUPS * 64u; gid += 61u, checked++) {
+            int32_t base = (int32_t)(gid / 64u * 64u) + (int32_t)(gid % 64u) * spread[sp];
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int32_t j = 0; j < 64; j++) {
+                uint32_t l = list[(uint32_t)(base + j) & 0xFFFFu];
+                const float *t0 = lights + 2u * l * 4u, *t1 = lights + (2u * l + 1u) * 4u;
+                for (uint32_t c = 0; c < 4; c++) {
+                    acc[c] += t0[c] * t1[0];
+                }
+            }
+            for (unsigned rows = 0; rows < 2; rows++) {
+                const uint8_t *o = d + FB_OUTS + (sp * 2u + rows) * FB_OUT + gid * 16u;
+                wrong[rows] += memcmp(o, acc, sizeof(acc)) != 0;
+            }
+        }
         if (!have) {
             O2N_INFO("gfx bench: texel fetches, %s: not measured",
                      sp ? "lanes spread" : "lanes on the same entries");
             continue;
         }
         O2N_INFO("gfx bench: texel fetches, %s (%u groups of 64 lanes, 192 fetches a lane): "
-                 "texel buffer %lu us, 2D rows %lu us (%lu%%); results %s",
+                 "texel buffer %lu us, 2D rows %lu us (%lu%%); results %s; against the CPU, "
+                 "wrong lanes of %u: texel buffer %u, 2D rows %u",
                  sp ? "lanes spread over the list" : "lanes on the same entries", FB_GROUPS,
                  (unsigned long)(ns[0] / 1000u), (unsigned long)(ns[1] / 1000u),
-                 (unsigned long)(ns[1] ? ns[0] * 100u / ns[1] : 0), same ? "equal" : "DIFFER");
+                 (unsigned long)(ns[1] ? ns[0] * 100u / ns[1] : 0), same ? "equal" : "DIFFER",
+                 checked, wrong[0], wrong[1]);
     }
 out:
     if (q) {
@@ -879,9 +1018,9 @@ out:
 }
 
 /* Draws batch t once into the cleared target and counts the pixels drawn in
-   each quarter (viewport). */
+   each quarter (viewport); *hash: FNV-1a of the picture. */
 static bool probe_one(const Bench *b, const Res *r, const DkImageView *view, unsigned t,
-                      uint32_t e0, uint32_t n[4])
+                      uint32_t e0, uint32_t n[4], uint32_t *hash)
 {
     DkCmdBuf cb = r->cb;
     dkCmdBufClear(cb);
@@ -905,23 +1044,26 @@ static bool probe_one(const Bench *b, const Res *r, const DkImageView *view, uns
     const uint32_t *px = (const uint32_t *)((const uint8_t *)dkMemBlockGetCpuAddr(r->data) +
                                             BENCH_PROBE);
     memset(n, 0, 4 * sizeof(*n));
+    uint32_t hv = 2166136261u;
     for (uint32_t y = 0; y < BENCH_RT; y++) {
         for (uint32_t x = 0; x < BENCH_RT; x++) {
             n[(y >= BENCH_RT / 2u) * 2u + (x >= BENCH_RT / 2u)] += px[y * BENCH_RT + x] != 0;
+            hv = (hv ^ px[y * BENCH_RT + x]) * 16777619u;
         }
     }
+    *hash = hv;
     return true;
 }
 
-/* Which of the 4 viewports the two 4-viewport batches reached (a vertex
-   shader's viewport mask is unverified on the console). False when the GPU
-   work did not finish. */
+/* Which of the 4 viewports the two 4-viewport batches reached (this shows
+   whether a vertex shader's viewport mask works). False when the GPU work
+   did not finish. */
 static bool viewport_probe(const Bench *b, const Res *r, const DkImageView *view, uint32_t e0)
 {
     static const unsigned which[2] = {B_VERTS_GS4, B_VERTS_MASK4};
     for (unsigned i = 0; i < 2; i++) {
-        uint32_t n[4];
-        if (!probe_one(b, r, view, which[i], e0, n)) {
+        uint32_t n[4], hv;
+        if (!probe_one(b, r, view, which[i], e0, n, &hv)) {
             O2N_ERR("gfx bench: viewport probe (%s): the GPU work did not finish",
                     k_batch[which[i]].name);
             return false;
@@ -932,6 +1074,60 @@ static bool viewport_probe(const Bench *b, const Res *r, const DkImageView *view
                  k_batch[which[i]].name, reached, n[0], n[1], n[2], n[3],
                  BENCH_RT * BENCH_RT / 4u);
     }
+    return true;
+}
+
+/* gpu_passthrough_test: the hardware pass-through geometry shader's
+   pictures against the same draws without a geometry shader, and what its
+   attribute skip mask does to the viewport mask it writes (own_bits: the
+   module's own skip mask has a bit set). False when the GPU work did not
+   finish. */
+static bool passthrough_probe(const Bench *b, const Res *r, const DkImageView *view,
+                              uint32_t e0, bool own_bits)
+{
+    static const unsigned which[7] = {B_VERTS_POS1, B_VERTS_FAST, B_VERTS, B_VERTS_FAST_ATTR,
+                                      B_VERTS_FAST_CULL, B_VERTS_FAST_CULL_SKIP0,
+                                      B_VERTS_FAST_CULL_SKIPVM};
+    uint32_t n[7][4], hv[7];
+    for (unsigned i = 0; i < 7; i++) {
+        if (!probe_one(b, r, view, which[i], e0, n[i], &hv[i])) {
+            O2N_ERR("gfx bench: pass-through probe (%s): the GPU work did not finish",
+                    k_batch[which[i]].name);
+            return false;
+        }
+    }
+    /* The culling draw as built, with the skip mask 0 and with the viewport
+       mask's skip bit. */
+    uint32_t left[3], right[3];
+    bool cull[3];
+    uint32_t left0 = n[0][0] + n[0][2], right0 = n[0][1] + n[0][3];
+    for (unsigned i = 0; i < 3; i++) {
+        left[i] = n[4 + i][0] + n[4 + i][2];
+        right[i] = n[4 + i][1] + n[4 + i][3];
+        cull[i] = left0 && right0 && left[i] * 10u < left0 && right[i] * 10u > right0 * 9u;
+    }
+    bool same1 = hv[1] == hv[0], same3 = hv[3] == hv[2];
+    if (same1 && same3 && cull[0]) {
+        O2N_INFO_LONG("gfx bench: hardware pass-through geometry shader: the same pictures as "
+                      "without a geometry shader (1 input; 3 inputs and 2 outputs forwarded), "
+                      "and a viewport mask of 0 drops the triangle (left half %u pixels, right "
+                      "%u; without the shader %u, %u)",
+                      left[0], right[0], left0, right0);
+    } else {
+        O2N_ERR("gfx bench: hardware pass-through geometry shader: 1 input %s, 3 inputs and "
+                "2 outputs %s (pictures %08x %08x, %08x %08x), viewport mask 0 %s (left half "
+                "%u pixels, right %u; without the shader %u, %u)",
+                same1 ? "right" : "WRONG", same3 ? "right" : "WRONG", hv[0], hv[1], hv[2], hv[3],
+                cull[0] ? "drops" : "WRONG", left[0], right[0], left0, right0);
+    }
+    /* What decides it: the shaders' own skip mask (uam's) and both masks by
+       hand. If a set bit drops the word, this reads "drops" for all 0 and
+       "is ignored" for the bit. */
+    O2N_INFO_LONG("gfx bench: hardware pass-through geometry shader, skip mask: the shader's "
+                  "own %s; all 0 by hand: viewport mask 0 %s (left half %u pixels, right %u); "
+                  "the viewport mask's bit by hand: %s (left half %u, right %u)",
+                  own_bits ? "has bits" : "is all 0", cull[1] ? "drops" : "is ignored", left[1],
+                  right[1], cull[2] ? "drops" : "is ignored", left[2], right[2]);
     return true;
 }
 
@@ -1301,9 +1497,20 @@ void o2n_nvn_bench(DkDevice dev, bool layers_only)
         [SH_GS4_GSH] = {benchgs4_gsh_dksh, benchgs4_gsh_dksh_size},
         [SH_GSL4_GSH] = {benchgsl4_gsh_dksh, benchgsl4_gsh_dksh_size},
         [SH_MASK4_VSH] = {benchmask4_vsh_dksh, benchmask4_vsh_dksh_size},
+        [SH_FAST_GSH] = {benchfastgs_gsh_dksh, benchfastgs_gsh_dksh_size},
+        [SH_FASTCULL_GSH] = {benchfastcull_gsh_dksh, benchfastcull_gsh_dksh_size},
         [SH_MASK1_VSH] = {benchmask1_vsh_dksh, benchmask1_vsh_dksh_size},
         [SH_MASKL4_VSH] = {benchmasklayer4_vsh_dksh, benchmasklayer4_vsh_dksh_size},
     };
+    /* The pass-through batches: with gpu_passthrough_test, when both
+       modules are pass-through ones (built with Ounce2NX's uam). */
+    bool fast = g_pt_test;
+    if (fast && !(fast_gs_module(mods[SH_FAST_GSH].data, mods[SH_FAST_GSH].size) &&
+                  fast_gs_module(mods[SH_FASTCULL_GSH].data, mods[SH_FASTCULL_GSH].size))) {
+        O2N_ERR("gfx bench: gpu_passthrough_test: the bench's pass-through geometry shaders "
+                "are plain ones (compiled by the stock uam); not tested");
+        fast = false;
+    }
     /* DKSH: a 24-byte header (magic, header size, control size, code size,
        ...); the control section first, the code after it. */
     uint32_t ctl[SH_COUNT], csz[SH_COUNT], off[SH_COUNT], total = 0;
@@ -1494,12 +1701,26 @@ void o2n_nvn_bench(DkDevice dev, bool layers_only)
         }
     }
     /* Group 4: register 0x47c written by hand. */
-    if (!run_group(&b, &r, B_LAYER_MASK4, B_COUNT, e0)) {
+    if (!run_group(&b, &r, B_LAYER_MASK4, B_VERTS_FAST, e0)) {
         return;
     }
-    log_group(rep, B_LAYER_MASK4, B_COUNT);
+    log_group(rep, B_LAYER_MASK4, B_VERTS_FAST);
     if (!layer_probe(&b, &r, LP_VPREL, e0, tri)) {
         return;
+    }
+    /* Group 5 (gpu_passthrough_test): the hardware pass-through geometry
+       shader. */
+    if (fast) {
+        if (!run_group(&b, &r, B_VERTS_FAST, B_COUNT, e0)) {
+            return;
+        }
+        log_group(rep, B_VERTS_FAST, B_COUNT);
+        if (!passthrough_probe(&b, &r, &view, e0,
+                               skip_mask_bits(mods[SH_FAST_GSH].data, mods[SH_FAST_GSH].size) ||
+                                   skip_mask_bits(mods[SH_FASTCULL_GSH].data,
+                                                  mods[SH_FASTCULL_GSH].size))) {
+            return;
+        }
     }
     release(&r);
     fetch_bench(dev);

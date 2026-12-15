@@ -18,8 +18,7 @@
 //
 // The runtime's Texture size row leaves out larger levels after the
 // texture is made and gives their memory back, but not where a GPU block
-// covers it: at 512, 1701 MiB were left out and 1115 MiB given back.
-// Here the levels above the cap never reach the pool.
+// covers it. Here the levels above the cap never reach the pool.
 //
 // At main+0x140848, where the loader starts on section 1, a TEX file goes
 // to the code here instead: section 1 is unpacked into a temporary buffer,
@@ -35,11 +34,8 @@
 // cloud textures keep their full size: a sky fills the screen.
 //
 // The cap is the row's: 128, 256 or 512 on the longest side (512 the
-// default: the look of the play setup's Texture size 512, without the
-// memory that setting cannot give back), or Full (the game's own code).
-// A race at 256 (with Texture size 512) peaked at 1420 MiB of
-// process memory, against 1790 to 1950 at the same points of two races
-// at Full; it made 4 of the game's 128 MiB texture pools, not 7. "256 colour" and
+// default: the look of Texture size 512, without the memory that row
+// cannot give back), or Full (the game's own code). "256 colour" and
 // "512 colour" give the sRGB formats (BC1, BC2, BC3, BC7 and ASTC sRGB:
 // the colour textures) one step more; the linear ones are material maps
 // (packed roughness, metal and AO, "_pbr", ".ao", masks) and normal maps

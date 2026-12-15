@@ -39,6 +39,9 @@ std::string progressText(const Task& t)
         }
         s = s.empty() ? n : s + ": " + n;
     }
+    if (!t.left.empty() && !s.empty()) {
+        s += ", " + t.left;
+    }
     return s.empty() ? "Working…" : s;
 }
 

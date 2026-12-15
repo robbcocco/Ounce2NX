@@ -31,14 +31,18 @@ PATCH_DIR = "patches"
 VERSIONS_DIR = "versions"  # versions/<version>/ of a profile of several updates
 VERSION_NAME = "version.ini"
 # The title keys a version's version.ini may hold (the others are shared).
-VERSION_TITLE_KEYS = ("module_id",)
+VERSION_TITLE_KEYS = ("module_id", "game_version")
 # games/local.ini.template: what local.ini holds, with comments; copied by
 # hand for a game already in games/, filled in by pack-game.py new.
 TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "games", LOCAL_NAME + ".template")
 # Only in profile.ini of a profile folder: make game reads them.
 TITLE_KEYS = ("name", "folder", "title_id", "version", "author", "display_version",
-              "save_size", "save_journal_size", "module_id")
+              "save_size", "save_journal_size", "module_id", "game_version", "experimental",
+              "overclocking")
+# overclocking = required: the game needs the console overclocked to play
+# well (the desktop app lists such games apart); the default not_required.
+OVERCLOCKING = ("not_required", "required")
 # Only in local.ini of a profile folder: paths on this machine, the
 # handheld clocks asked for on this console (game.ini's handheld_clocks) and
 # how the movies are re-encoded (the desktop app's Movies row).
@@ -47,6 +51,9 @@ CLOCKS = ("retail", "memory_1600", "system")  # the first is the default
 MOVIE_DEFAULTS = {"movie_size": "1280x720", "movie_fps": "30"}
 MOVIE_MAX = (1280, 720)  # the largest movie_size (o2n_movies.py --max)
 LOCAL_KEYS = PATH_KEYS + ("handheld_clocks", "movie_size", "movie_fps")
+# Local keys older desktop apps wrote: still taken, no longer read (the app
+# always re-encodes to MOVIE_DEFAULTS).
+UNUSED_LOCAL_KEYS = ("movie_size", "movie_fps")
 # Profile keys that are gone, and what replaced them; a line with one is
 # refused. The runtime refuses those a game.ini could carry too (k_gone in
 # src/common/config.c).
@@ -100,6 +107,25 @@ def version_dir(path, version=None):
     v = chosen_version(path) if version is None else version
     folder = profile_folder(path)
     return None if v is None or not folder else os.path.join(folder, VERSIONS_DIR, str(v))
+
+
+def game_versions(path):
+    """The game's own name of each version the profile is made for
+    (game_version, such as 1.1.1), {version: name}; a version without one is
+    left out."""
+    out = {}
+    for v in versions(path) or [None]:
+        keys = {}
+        for _at, line in lines(path, v):
+            k, val = [x.strip() for x in line.split("=", 1)]
+            keys[k] = val.split(" #", 1)[0].strip()
+        try:
+            ver = int(keys.get("version", ""), 0)
+        except ValueError:
+            continue
+        if keys.get("game_version"):
+            out[ver] = keys["game_version"]
+    return out
 
 
 def local_exefs(path):
@@ -243,6 +269,15 @@ def lines(path, version=None):
                 raise ProfileError("%s: %s is %s: put it in %s next to %s (git-ignored)" %
                                    (at, k, "a path on this machine" if k in PATH_KEYS
                                     else "a choice for this console", LOCAL_NAME, PROFILE_NAME))
+            if k == "experimental":
+                v = line.split("=", 1)[1].split(" #", 1)[0].strip().lower()
+                if v not in ("0", "1", "yes", "no", "true", "false", "on", "off"):
+                    raise ProfileError("%s: experimental must be 1 or 0" % at)
+            if k == "overclocking":
+                v = line.split("=", 1)[1].split(" #", 1)[0].strip()
+                if v not in OVERCLOCKING:
+                    raise ProfileError("%s: overclocking must be %s or %s" %
+                                       (at, OVERCLOCKING[0], OVERCLOCKING[1]))
             if k == "handheld_clocks":
                 v = line.split("=", 1)[1].split(" #", 1)[0].strip()
                 if v not in CLOCKS:
