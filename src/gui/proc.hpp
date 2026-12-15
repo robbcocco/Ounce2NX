@@ -3,6 +3,7 @@
 // Linux and macOS, its job object on Windows.
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,7 +41,7 @@ class Process
     void* job = nullptr;
     void* out = nullptr;
 #else
-    int pid = -1;
+    std::atomic<int> pid{-1}; // read by stop() on another thread
     int fd = -1;
 #endif
 };

@@ -8,12 +8,12 @@
 // queue's draw (main+0x53260, both queue kinds) walks that list and skips
 // an effect whose disable byte is set; else it calls its renderer
 // (renderer vtable +0x18: renderer, effect, queue). The scripts use the same
-// byte ("C3dFx.disable"). The race's effects at 640x360 (draw dump P6131,
-// passes named by their shader files): GTAO (pow, gtao, two bilateral blurs,
-// the second writes the occlusion into the blue channel of G-buffer target
-// 3, channel mask 0x4), screen-space reflections (trace, uv resolve, six
-// mip blurs, apply) and motion blur (a blur into a temporary target, then a
-// copy back into the scene).
+// byte ("C3dFx.disable"). The race's effects at 640x360 (passes named by
+// their shader files): GTAO (pow, gtao, two bilateral blurs, the second
+// writes the occlusion into the blue channel of G-buffer target 3, channel
+// mask 0x4), screen-space reflections (trace, uv resolve, six mip blurs,
+// apply) and motion blur (a blur into a temporary target, then a copy back
+// into the scene).
 //
 // Off sets the disable byte of the effects of that type at the queue's
 // check, so the engine skips them as it skips any effect a script turned
@@ -26,14 +26,12 @@
 //   part. No GTAO pass at all.
 // - Screen reflections Off: no screen-space reflections; the lighting's
 //   own reflections (light probes, sky) stay.
-// - Motion blur Off: the scene is not blurred. Later in the frame the
-//   motion blur shader runs once more, into a 640x360 target nothing else
-//   in the frame reads (motion vectors for DLSS); whether that draw belongs
-//   to this effect is not known, and the runtime's upscalers, which stand
-//   in for DLSS, read no motion vectors either way.
+// - Motion blur Off: the scene is not blurred. The DLSS motion vectors,
+//   which the motion blur shader also draws, are the DLSS effect's own
+//   pass (34-dlss-motion.ini).
 // What each effect's passes write is read only by its own later passes in
-// that frame (draw dump P6131), besides the scene and the blue channel
-// above, so skipping them leaves nothing unwritten that another pass reads.
+// that frame, besides the scene and the blue channel above, so skipping
+// them leaves nothing unwritten that another pass reads.
 // Volumetric fog has no row for that reason: the transparent draws read
 // its 106x59x64 volume.
 // The queue's check reads the effect at x1 into w8 (main+0x535dc, and
@@ -44,16 +42,13 @@
 // choice is off, so with every row at the game's choice the check is the
 // game's.
 //
-// Screen reflections Half: the reflections renderer (main+0x2939c; x1 the effect)
-// sizes its targets from C3dFxScreenspaceReflections.res (+0x3c, a scale of
-// the scene: 1.0 in the race) every frame and has its own path for a scale
-// below 1 (no stencil test at full size). Half caps the scale at 0.5 at the
-// renderer's start: a quarter of the pixels to trace and blur. The
-// renderer's first word, pacibsp, is a no-op on the Switch 1 and is left
-// out.
-//
-// Unverified on the console. The wording is provisional; Ambient occlusion
-// copies Pokopia's row.
+// Screen reflections Half: the reflections renderer (main+0x2939c; x1 the
+// effect) sizes its targets from C3dFxScreenspaceReflections.res (+0x3c, a
+// scale of the scene: 1.0 in the race) every frame and has its own path
+// for a scale below 1 (no stencil test at full size). Half caps the scale
+// at 0.5 at the renderer's start: a quarter of the pixels to trace and
+// blur. The renderer's first word, pacibsp, is a no-op on the Switch 1 and
+// is left out.
 
 //! base = 0x1d0
 //! option = ao:game off Ambient occlusion: Game's choice

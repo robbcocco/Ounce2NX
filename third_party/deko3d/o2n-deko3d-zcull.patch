@@ -7,7 +7,7 @@
  
  using namespace dk::detail;
  using namespace maxwell;
-@@ -24,4 +25,35 @@
+@@ -24,4 +25,51 @@
  	out.layerSize = (out.width * out.height + zcullInfo.pixel_squares_by_aliquots - 1) / zcullInfo.pixel_squares_by_aliquots;
  	out.imageSize = out.layerSize * out.depth;
  	out.totalSize = zcullInfo.region_header_size + out.imageSize * zcullInfo.region_byte_multiplier + zcullInfo.subregion_header_size;
@@ -17,6 +17,22 @@
 +	// error. Switch 1 NVN writes the low 16 bits of the layer size (its
 +	// image size goes in shifted left by 16, as here).
 +	out.layerSize &= 0xFFFF;
++}
++
++// Ounce2NX: a colour target's base layer and layer count, the seventh and
++// ninth words of its registers (methods 0x206 and 0x208 + 0x10 * id; Mesa's
++// nvc0_validate_fb writes first_layer + count and first_layer there, and its
++// clears count layers from the base). 0.5.0 never writes the base layer, so
++// a 3D target's draws went to its first slice whatever slice the view named.
++// The runtime sets them after a bind (count 0 leaves the layer count) and
++// puts the base layer back to 0 at the next one.
++extern "C" void o2nCmdBufSetColorTargetLayer(DkCmdBuf obj, uint32_t id, uint32_t first, uint32_t count)
++{
++	CmdBufWriter w{obj};
++	w.reserve(2);
++	if (count)
++		w << MakeInlineCmd(Subchannel3D, 0x206 + 0x10 * id, first + count);
++	w << MakeInlineCmd(Subchannel3D, 0x208 + 0x10 * id, first);
 +}
 +
 +// Ounce2NX: the 3D engine's render condition (methods 0x554..0x556: Mesa's

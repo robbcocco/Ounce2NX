@@ -1,8 +1,7 @@
 // Replacement for 8193fa6e48428f54, a second build of the game's ambient
 // occlusion pass with the same code as 45afc24df093ab72 (same translated
-// GLSL; not seen drawn in any run so far). Same as 2a2eac89ec3cc9ae: no
-// occlusion. A replacement takes the bindings of one shader, so each of the
-// two needs its own key.
+// GLSL). Same as 2a2eac89ec3cc9ae: no occlusion. A replacement takes the
+// bindings of one shader, so each of the two needs its own key.
 #version 450 core
 #extension GL_ARB_gpu_shader_int64 : enable
 #extension GL_ARB_shader_ballot : enable

@@ -2,8 +2,8 @@
 
 /*
  * State held back in a frame the present gate does not show (nvn_dk.c
- * held_send). Such a frame leaves out nearly all of its draws, yet its
- * replay sent each state record to deko3d at once. Now a few kinds of
+ * held_send). Such a frame leaves out nearly all of its draws, so sending
+ * each state record to deko3d at once is mostly wasted. A few kinds of
  * state record only note their value here. The replay sends the last
  * value of each before the next record that may use the GPU's state or
  * does work (a draw or dispatch that runs, a clear, a copy, a barrier, a

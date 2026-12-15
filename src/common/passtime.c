@@ -10,6 +10,7 @@ void o2n_pt_init(O2nPassTable *t)
     memset(t, 0, sizeof(*t));
     t->e[O2N_PT_NONE].used = true;
     t->e[O2N_PT_OTHER].used = true;
+    t->e[O2N_PT_LATE].used = true;
 }
 
 static bool same(const O2nPassShape *a, const O2nPassShape *b)
@@ -65,6 +66,16 @@ static void fold(O2nPassEnt *into, const O2nPassEnt *e)
     for (uint32_t c = 0; c < O2N_PT_CTRS; c++) {
         into->ctr[c] += e->ctr[c];
     }
+}
+
+/* A shape's hash for o2n_pt_find; never 0 (no entry). */
+static uint64_t shape_hash(const O2nPassShape *s)
+{
+    const uint64_t m = 0x9E3779B97F4A7C15ull;
+    uint64_t k = (s->cs ^ ((uint64_t)s->w << 32 | s->h)) * m;
+    k = (k ^ ((uint64_t)s->cfmt << 32 | s->dfmt)) * m;
+    k = (k ^ ((uint64_t)s->ncolor << 32 | s->nth)) * m;
+    return (k ^ k >> 29) | 1;
 }
 
 /* The smallest and largest viewport of entry e, with w x h (by area). */
@@ -159,7 +170,7 @@ static uint32_t sibling(const O2nPassTable *t, uint32_t i)
 {
     const O2nPassShape *s = &t->e[i].shape;
     uint32_t best = 0, best_d = 0;
-    for (uint32_t j = O2N_PT_OTHER + 1; j < O2N_PT_SHAPES; j++) {
+    for (uint32_t j = O2N_PT_FIRST; j < O2N_PT_SHAPES; j++) {
         const O2nPassEnt *e = &t->e[j];
         if (j == i || !e->used || !resized(&e->shape, s)) {
             continue;
@@ -176,19 +187,27 @@ static uint32_t sibling(const O2nPassTable *t, uint32_t i)
 uint32_t o2n_pt_find(O2nPassTable *t, const O2nPassShape *s, uint64_t frame,
                      uint64_t keep_after)
 {
+    /* The hashes first: 8 bytes an entry, where an entry is some 470 and
+       the table more than the CPU's first cache holds. A find runs at
+       every render-target bind. */
+    const uint64_t k = shape_hash(s);
+    for (uint32_t i = O2N_PT_FIRST; i < O2N_PT_SHAPES; i++) {
+        if (t->key[i] == k && same(&t->e[i].shape, s)) {
+            t->e[i].last = frame;
+            size_seen(&t->e[i], s);
+            return i;
+        }
+    }
+    /* A new shape: the same pass at another size not bound in this frame,
+       else the first free entry, else the one bound longest ago. */
     uint32_t free_i = 0, old_i = 0, size_i = 0, size_d = 0, near_i = 0, near_d = 0;
-    for (uint32_t i = O2N_PT_OTHER + 1; i < O2N_PT_SHAPES; i++) {
+    for (uint32_t i = O2N_PT_FIRST; i < O2N_PT_SHAPES; i++) {
         O2nPassEnt *e = &t->e[i];
         if (!e->used) {
             if (!free_i) {
                 free_i = i;
             }
             continue;
-        }
-        if (same(&e->shape, s)) {
-            e->last = frame;
-            size_seen(e, s);
-            return i;
         }
         if (!old_i || e->last < t->e[old_i].last) {
             old_i = i;
@@ -210,6 +229,7 @@ uint32_t o2n_pt_find(O2nPassTable *t, const O2nPassShape *s, uint64_t frame,
         O2nPassEnt *e = &t->e[size_i];
         e->shape = *s;
         e->last = frame;
+        t->key[size_i] = k;
         size_seen(e, s);
         return size_i;
     }
@@ -239,20 +259,29 @@ uint32_t o2n_pt_find(O2nPassTable *t, const O2nPassShape *s, uint64_t frame,
     t->e[i].used = true;
     t->e[i].shape = *s;
     t->e[i].last = frame;
+    t->key[i] = k;
     size_seen(&t->e[i], s);
     return i;
 }
 
-/* Misra-Gries: one more of `key` in the O2N_PT_PS counters. */
-static void heavy_add(uint64_t *keys, uint64_t *n, uint64_t key)
+/* Misra-Gries: one more of `key` in the O2N_PT_PS counters. *hint is the
+   counter the last call found or took, tried first: a key has at most one
+   counted counter, so the result is the same as the search's. */
+static void heavy_add(uint64_t *keys, uint64_t *n, uint64_t key, uint8_t *hint)
 {
     if (!key) {
+        return;
+    }
+    uint32_t h = *hint;
+    if (h < O2N_PT_PS && n[h] && keys[h] == key) {
+        n[h]++;
         return;
     }
     uint32_t empty = O2N_PT_PS;
     for (uint32_t k = 0; k < O2N_PT_PS; k++) {
         if (n[k] && keys[k] == key) {
             n[k]++;
+            *hint = (uint8_t)k;
             return;
         }
         if (!n[k] && empty == O2N_PT_PS) {
@@ -262,6 +291,7 @@ static void heavy_add(uint64_t *keys, uint64_t *n, uint64_t key)
     if (empty < O2N_PT_PS) {
         keys[empty] = key;
         n[empty] = 1;
+        *hint = (uint8_t)empty;
         return;
     }
     for (uint32_t k = 0; k < O2N_PT_PS; k++) {
@@ -276,7 +306,7 @@ void o2n_pt_draw(O2nPassTable *t, uint32_t i, uint64_t key)
     }
     O2nPassEnt *e = &t->e[i];
     e->draws++;
-    heavy_add(e->ps_key, e->ps_n, key);
+    heavy_add(e->ps_key, e->ps_n, key, &e->ps_hint);
 }
 
 void o2n_pt_draw_vs(O2nPassTable *t, uint32_t i, uint64_t key)
@@ -284,7 +314,7 @@ void o2n_pt_draw_vs(O2nPassTable *t, uint32_t i, uint64_t key)
     if (i >= O2N_PT_SHAPES) {
         return;
     }
-    heavy_add(t->e[i].vs_key, t->e[i].vs_n, key);
+    heavy_add(t->e[i].vs_key, t->e[i].vs_n, key, &t->e[i].vs_hint);
 }
 
 void o2n_pt_dispatch(O2nPassTable *t, uint32_t i, uint64_t groups)
@@ -402,7 +432,7 @@ void o2n_pt_gaps(const uint64_t *ts, const uint8_t *kind, const uint8_t *from, u
 uint32_t o2n_pt_merge_sizes(O2nPassTable *t, uint64_t keep_after)
 {
     uint32_t n = 0;
-    for (uint32_t i = O2N_PT_OTHER + 1; i < O2N_PT_SHAPES; i++) {
+    for (uint32_t i = O2N_PT_FIRST; i < O2N_PT_SHAPES; i++) {
         O2nPassEnt *e = &t->e[i];
         if (!e->used || e->shape.cs || e->last >= keep_after) {
             continue;

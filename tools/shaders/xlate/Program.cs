@@ -52,6 +52,10 @@ sealed class Accessor : IGpuAccessor
     // exact, so depth passes still match).
     // Short predicated blocks before their branch (ConditionalHoist); the host file's false builds without them.
     public bool QueryHostConditionalHoist() => H("QueryHostConditionalHoist", true);
+    // Compute loops end after 2^20 rounds (GlslGenerator LoopGuardRounds): their bounds often come from storage buffer
+    // data, and one that reads differently here than on the console must not keep the GPU busy. The host file sets it for
+    // every stage.
+    public bool QueryHostLoopGuard() => H("QueryHostLoopGuard", (string)_job["stage"] == "cs");
     public bool QueryHostReducedPrecision() =>
         H("QueryHostReducedPrecision", false) ||
         (H("QueryHostReducedPrecisionFragment", false) && (string)_job["stage"] == "ps");
@@ -65,6 +69,12 @@ sealed class Accessor : IGpuAccessor
     }
     public int[] QueryAmpereComputeC0Layout() => _job["nvn2_cs"] is JsonArray l ? l.Select(v => (int)v).ToArray() : null;
     public int QueryAmpereStageBank() => _job["stage_bank"] is JsonNode b ? (int)b : -1;
+    // Job "ubo_table_cbuf" (o2n_shbuild.py sbuf_retry): uniform-table loads read constant buffers, not storage bindings.
+    public bool QueryComputeUniformTableAsConstant() => _job["ubo_table_cbuf"] is JsonNode n && (bool)n;
+    // Raw global memory through the runtime's window binding (nvn_dk.c raw_stage): GLSL has no pointers.
+    public bool QueryHostRawWindow() => true;
+    // Texture handles whose array samples read layer 0 (pitch-linear textures bound there): "layer_clamp": [8, ...].
+    public bool QueryTextureClampLayer(int handle) => _job["layer_clamp"] is JsonArray a && a.Any(v => (int)v == handle);
 
     public bool QueryHostSupportsBgraFormat() => H("QueryHostSupportsBgraFormat", true);
     public bool QueryHostSupportsFragmentShaderInterlock() => H("QueryHostSupportsFragmentShaderInterlock", true);
@@ -73,6 +83,15 @@ sealed class Accessor : IGpuAccessor
     // `passthrough'"); the library then writes a plain geometry shader that copies every attribute of each
     // vertex of the input primitive, the same result when that primitive is the one the draw sends.
     public bool QueryHostSupportsGeometryShaderPassthrough() => H("QueryHostSupportsGeometryShaderPassthrough", false);
+    // True: a pass-through geometry shader is written for uam's own pass-through mode instead ("#pragma
+    // o2n_gs_passthrough": the hardware forwards each primitive, the shader writes only its viewport mask
+    // and layer). Off until a console run shows the Switch 1 GPU draws such a module right; an A/B pack
+    // turns it on with --host.
+    public bool QueryHostGeometryShaderPassthroughPragma() => H("QueryHostGeometryShaderPassthroughPragma", false);
+    // True: three 16-bit stores at c, c + 2 and c + 4 from one offset become one plain store and one
+    // atomic and/or pair (GlobalToStorage), not three pairs. Off until a console run shows a merged
+    // culling shader draws the same; an A/B pack turns it on with --host.
+    public bool QueryHostMergeU16Triples() => H("QueryHostMergeU16Triples", false);
 
     // A geometry shader's input primitive. The shader code does not name it (the draw's primitive decides
     // it), and the library takes points without one: a geometry shader that reads triangles then reads one

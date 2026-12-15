@@ -405,7 +405,10 @@ namespace Ryujinx.Graphics.Shader.Translation
                     this.Store(StorageKind.Output, IoVariable.UserDefined, null, Const(index), Const(3), w);
                 }
 
-                if (TranslatorContext.Definitions.GpPassthrough && !TranslatorContext.GpuAccessor.QueryHostSupportsGeometryShaderPassthrough())
+                // Ounce2NX: a host that compiles the shader as a pass-through one (QueryHostGeometryShaderPassthroughPragma) needs no copies:
+                // the GPU forwards the primitive itself, and the shader's viewport mask (0: dropped) and layer go with it.
+                if (TranslatorContext.Definitions.GpPassthrough && !TranslatorContext.GpuAccessor.QueryHostSupportsGeometryShaderPassthrough() &&
+                    !TranslatorContext.GpuAccessor.QueryHostGeometryShaderPassthroughPragma())
                 {
                     int inputStart, inputEnd, inputStep;
 

@@ -93,6 +93,9 @@ Retries, each reported in results.tsv:
   - textureSize on a texture the translator took as 2D: uam rejects the
     swizzle when the texture is really 3D (TXQ has no type); translated again
     with that handle typed 3D (or as the shader's image of that handle);
+  - a compute shader with more than 16 storage buffers (Switch 2 compute
+    shaders read their uniform buffers through global memory too):
+    translated again reading those as uniform buffers;
   - a uam crash or timeout: compiled again without 'precise' (which only
     forbids fusing and reordering float operations). Such modules are
     marked in results.tsv and summary.txt.
@@ -112,9 +115,7 @@ version builds takes it too; one that compiled only without 'precise' does
 not, while the first version compiled with it. b/pick/ holds the modules taken, ahead of the
 first version's in the pack; results.tsv names each and summary.txt counts
 them. Off by default: it costs a second translation of every shader and
-the compiles of those that differ (Pokopia: 1.4 hours on 16 cores), and
-it took 0 of Fast Fusion's shaders, 13 of tennis's and 561 of Pokopia's
-131435 (0.003% fewer instructions).
+the compiles of those that differ, and it rarely finds a better one.
 """
 import collections
 import concurrent.futures as cf
@@ -519,7 +520,7 @@ SWAP = re.compile(r"(?:@(\S+) )?([0-9a-fA-F]{16}) ([0-9a-fA-F]{16})(?: .*)?")
 
 
 def profile_swaps(path):
-    """{replacement key: (replaced key, source)} from the profile's
+    """{replacement key: ([replaced keys], source)} from the profile's
     shader_swap lines; each replacement's source is <profile
     folder>/custom_shaders/<replacement key>.glsl. Stops when one is missing."""
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -540,43 +541,66 @@ def profile_swaps(path):
         if not m:
             die("%s: shader_swap must be '[@<option>] <key> <key> [note]'" % at)
         frm, to = m.group(2).lower(), m.group(3).lower()
-        if to in out and out[to][0] != frm:
-            die("%s: %s already replaces %s; a replacement takes the bindings of one shader" %
-                (at, to, out[to][0]))
+        if to in out:
+            if frm not in out[to][0]:
+                out[to][0].append(frm)
+            continue
         src = os.path.join(folder, "custom_shaders", to + ".glsl")
         if vdir and os.path.isfile(os.path.join(vdir, "custom_shaders", to + ".glsl")):
             src = os.path.join(vdir, "custom_shaders", to + ".glsl")
         if not os.path.isfile(src):
             missing.append(src)
-        out[to] = (frm, src)
+        out[to] = ([frm], src)
     if missing:
         die("the profile's shader_swap replacement source(s) %s are missing" %
             ", ".join(sorted(set(missing))))
     return out
 
 
+def swap_bindings(gd, to, frms):
+    """The bindings of a replacement: those of the shader it replaces. One
+    that replaces several shaders (the same pass in several builds) needs
+    the same textures, images and storage buffers in all of them, and gets
+    the uniform buffers they all have at the same binding and slot."""
+    res = []
+    for frm in frms:
+        with open(os.path.join(gd, frm + ".json")) as f:
+            res.append(json.load(f))
+    for k in ("textures", "images", "sbufs"):
+        if any(r.get(k) != res[0].get(k) for r in res[1:]):
+            die("shader_swap replacement %s replaces shaders with other %s (%s); one module "
+                "takes the same bindings in all of them" % (to, k, " ".join(frms)))
+    if len(res) > 1 and "cbufs" in res[0]:
+        res[0]["cbufs"] = [c for c in res[0]["cbufs"] if all(c in r.get("cbufs", []) for r in res)]
+    return res[0]
+
+
 def build_swaps(opts, jobs, comp, fails):
     """The profile's shader_swap replacements whose replaced shader is in
     this build: glsl/<key>.glsl.gz from the source, glsl/<key>.json from the
     replaced shader's (same bindings), then compiled like the others into
-    dksh/<key>.dksh. Returns their jobs ({key, stage, swap_of})."""
+    dksh/<key>.dksh. Returns their jobs ({key, stage, swap_of}: the first
+    shader it replaces in this build)."""
     stage = {j["key"]: j["stage"] for j in jobs}
     gd = os.path.join(opts.work, "glsl")
     out, ok, skipped = [], [], []
-    for to, (frm, src) in sorted(opts.swaps.items()):
+    for to, (frms, src) in sorted(opts.swaps.items()):
         if to in stage:
             die("shader_swap replacement %s is the key of one of the game's own shaders; "
                 "give it another" % to)
-        if frm not in stage:
+        here = sorted(f for f in frms if f in stage)
+        if not here:
             skipped.append(to)
             continue
-        job = {"key": to, "stage": stage[frm], "swap_of": frm}
+        if len({stage[f] for f in here}) > 1:
+            die("shader_swap replacement %s replaces shaders of several stages" % to)
+        job = {"key": to, "stage": stage[here[0]], "swap_of": here[0]}
         out.append(job)
-        if frm in fails or comp.get(frm, (1,))[0] != 0:
-            fails[to] = ("the shader it replaces did not build", frm)
+        bad = [f for f in here if f in fails or comp.get(f, (1,))[0] != 0]
+        if bad:
+            fails[to] = ("the shader it replaces did not build", bad[0])
             continue
-        with open(os.path.join(gd, frm + ".json")) as f:
-            res = json.load(f)
+        res = swap_bindings(gd, to, here)
         res["key"] = to
         with open(os.path.join(gd, to + ".json.tmp"), "w") as f:
             json.dump(res, f, indent=2)
@@ -632,8 +656,7 @@ def make_jobs(opts, rows, keys):
     +0x58 thread group, +0x64 shared memory, +0x68 local memory per thread,
     +0xa9.. +0xba the c0 layout. A geometry shader with byte +0x5a set gets
     "gs_viewport_relative" (the translator: each viewport's copy of a
-    primitive goes to the layer of that viewport; inferred from the shaders
-    that set it, confirmed on the console with one title)."""
+    primitive goes to the layer of that viewport)."""
     ind = os.path.join(opts.work, "in")
     saved = os.path.join(opts.work, "jobs.json")
     old = {}
@@ -838,6 +861,9 @@ def translate(opts, jobs, fails, log=False):
     if not jobs:
         return
     step = BATCH * opts.j
+    # Batches take about the same time: the time left goes by the count,
+    # from the first.
+    left = TimeLeft([1] * len(jobs), after=0)
     for b in range(0, len(jobs), step):
         batch = jobs[b:b + step]
         write_inputs(opts, batch)
@@ -849,9 +875,11 @@ def translate(opts, jobs, fails, log=False):
         if log:
             with open(os.path.join(opts.work, DONE_NAME), "a") as f:
                 f.write("".join(j["key"] + "\n" for j in batch))
+        left.done(len(batch))
         if len(jobs) > step:
-            print("o2n_shbuild: %stranslated %d of %d" % (
-                getattr(opts, "label", ""), min(b + step, len(jobs)), len(jobs)), flush=True)
+            print("o2n_shbuild: %stranslated %d of %d%s" % (
+                getattr(opts, "label", ""), min(b + step, len(jobs)), len(jobs), left.text()),
+                flush=True)
 
 
 def translate_batch(opts, jobs, fails):
@@ -901,12 +929,16 @@ def load_fails(opts):
 
 def image_lines(path):
     """The '<key> <slot> 0x<NVN format> <texel buffer>' lines of a runtime
-    logs/shader-images.txt, normalised."""
+    logs/shader-images.txt, and its '<key> t<binding> pitch' lines (a texture
+    binding given a pitch-linear texture), normalised."""
     out = set()
     with open(path) as f:
         for line in f:
             p = line.split()
-            if len(p) >= 3 and KEY.fullmatch(p[0]):
+            if len(p) == 3 and KEY.fullmatch(p[0]) and p[1][:1] == "t" and p[2] == "pitch":
+                with contextlib.suppress(ValueError):
+                    out.add("%s t%d pitch" % (p[0], int(p[1][1:])))
+            elif len(p) >= 3 and KEY.fullmatch(p[0]):
                 try:
                     out.add("%s %d 0x%x %s" % (p[0], int(p[1]), int(p[2], 16),
                                                p[3] if len(p) > 3 else "0"))
@@ -956,10 +988,9 @@ def gs_programs(opts, rows):
     the programs of <extract dir>/programs.tsv it is in, what the stage
     before it (domain, else vertex) writes and the pixel shader reads. The
     hardware forwards what the program links; the translator, which sees one
-    shader, copies all 32 attributes without this, which costs GPU time (one
-    title's shadow pass: about 6 ms a frame of 41). One not in any program
-    keeps all 32. Returns ({}, None) without programs.tsv (an extraction
-    made before it was written)."""
+    shader, copies all 32 attributes without this, which costs GPU time.
+    One not in any program keeps all 32. Returns ({}, None) without
+    programs.tsv (an extraction made before it was written)."""
     path = os.path.join(opts.extract, "programs.tsv")
     if not os.path.exists(path):
         return {}, None
@@ -1014,7 +1045,8 @@ def image_formats(opts, jobs):
     seen = collections.defaultdict(set)
     for line in opts.image_lines:
         p = line.split()
-        seen[(p[0], int(p[1]))].add(int(p[2], 16))
+        if p[2] != "pitch":
+            seen[(p[0], int(p[1]))].add(int(p[2], 16))
     byk = {j["key"]: j for j in jobs}
     changed, notes = {}, []
     for (key, slot), fmts in sorted(seen.items()):
@@ -1048,6 +1080,30 @@ def image_formats(opts, jobs):
     return list(changed.values()), notes
 
 
+def layer_clamps(opts, jobs):
+    """The jobs with a texture binding given a pitch-linear texture (the
+    't<binding> pitch' lines of opts.image_lines) that samples it as an
+    array: "layer_clamp" names those handles, whose array samples the
+    translator makes read layer 0 (the texture's one layer: Switch 2 hardware
+    clamps the layer; the Switch 1 does not and reads past it). Returns the jobs
+    changed (to translate again)."""
+    byk = {j["key"]: j for j in jobs}
+    binds = collections.defaultdict(set)
+    for line in opts.image_lines:
+        p = line.split()
+        if p[2] == "pitch" and p[0] in byk:
+            binds[p[0]].add(int(p[1][1:]))
+    changed = []
+    for key, bs in sorted(binds.items()):
+        info = read_json(os.path.join(opts.work, "glsl", key + ".json")) or {}
+        hs = sorted({t["handle"] for t in info.get("textures", []) if t.get("binding") in bs and
+                     "Array" in t.get("type", "") and t.get("cbuf_slot", -1) < 0})
+        if hs and byk[key].get("layer_clamp") != hs:
+            byk[key]["layer_clamp"] = hs
+            changed.append(byk[key])
+    return changed
+
+
 # --- compiling -------------------------------------------------------------------------
 
 def read_json(path):
@@ -1068,9 +1124,9 @@ def nonempty(path):
 
 
 def compile_memory(size):
-    """Bytes one uam compile of a GLSL source of `size` bytes is counted as: peaks measured
-    on the largest shaders of two games were 0.2 to 0.7 GB for 1 to 3 MB compute shaders and
-    1.4 GB for a 1.9 MB pixel shader."""
+    """Bytes one uam compile of a GLSL source of `size` bytes is counted as:
+    128 MiB plus 800 bytes per byte of source, above the peaks of the
+    largest known shaders (up to 1.4 GB for a 1.9 MB pixel shader)."""
     return (128 << 20) + size * 800
 
 
@@ -1084,6 +1140,34 @@ def free_memory():
     except OSError:
         pass
     return 0
+
+
+def compile_cost(size):
+    """How long uam takes for a GLSL source of `size` bytes, in relative
+    units: size^1.6, plus 2 for each start of uam (it counts in builds of
+    many small sources). The time left runs long at the start, while the
+    largest sources compile first."""
+    return 2 + (size / 1e4) ** 1.6
+
+
+class TimeLeft:
+    """The time left of work whose parts cost `costs` (any unit), from the
+    time it took so far: shown after `after` seconds and 1% of the work."""
+
+    def __init__(self, costs, after=60):
+        self.total, self.spent, self.t0 = float(sum(costs)), 0.0, time.monotonic()
+        self.after = after
+
+    def done(self, cost):
+        self.spent += cost
+
+    def text(self, now=None):
+        """", about N s left" for the progress line, or ""."""
+        took = (now if now is not None else time.monotonic()) - self.t0
+        if took < self.after or self.total <= 0 or self.spent < 0.01 * self.total or \
+                self.spent >= self.total:
+            return ""
+        return ", about %d s left" % round(took * max(self.total - self.spent, 0) / self.spent)
 
 
 class MemBudget:
@@ -1152,18 +1236,24 @@ class Compiler:
         comp/<key>.json with the GLSL's hash, and reused while that matches
         and uam is the same, or the changes of a newer uam do not reach it
         (UamChanges). uam reads the source unpacked to tmp/, deleted after."""
-        key, st = job["key"], job["stage"]
+        return self.reused(job) or self.fresh(job)
+
+    def reused(self, job):
+        """compile()'s answer from the saved result, or None when the
+        source has to be compiled."""
+        key = job["key"]
         w = self.opts.work
+        m = read_json(os.path.join(w, "comp", key + ".json"))
+        if not isinstance(m, dict):
+            return None
         data = read_glsl(self.opts, key)
         dst = os.path.join(w, "dksh", key + ".dksh")
-        memo = os.path.join(w, "comp", key + ".json")
         h = hashlib.sha1(data).hexdigest()
         cap = self.opts.maxregs.get(key, 0)
-        m = read_json(memo)
         # A result that cannot be read, or a shader file left empty, is
         # compiled again: a machine that stopped before they reached the
         # disk (WSL shutting down) leaves such files.
-        if isinstance(m, dict) and m.get("glsl") == h and m.get("maxreg", 0) == cap and \
+        if m.get("glsl") == h and m.get("maxreg", 0) == cap and \
                 "rc" in m and (m["rc"] != 0 or nonempty(dst)):
             same = m.get("uam") == self.uam_hash
             if same or self.changes.keeps(m, data, dst):
@@ -1171,6 +1261,17 @@ class Compiler:
                     with self.kept_lock:
                         self.kept += 1
                 return key, m["rc"], m.get("err", ""), m.get("secs", 0), m.get("note", "")
+        return None
+
+    def fresh(self, job):
+        """compile() running uam."""
+        key, st = job["key"], job["stage"]
+        w = self.opts.work
+        data = read_glsl(self.opts, key)
+        dst = os.path.join(w, "dksh", key + ".dksh")
+        memo = os.path.join(w, "comp", key + ".json")
+        h = hashlib.sha1(data).hexdigest()
+        cap = self.opts.maxregs.get(key, 0)
         src = os.path.join(w, "tmp", key + ".glsl")
         with open(src, "wb") as f:
             f.write(data)
@@ -1227,20 +1328,36 @@ def compile_all(opts, comp, todo):
           "results with the same source and uam are reused)" % (lab, len(todo), len(reps)),
           flush=True)
     # Progress: each source counted when it is done, at most a line every 2
-    # s. The largest go first and take minutes each, so counting in the
-    # order handed out (and a line per 1000) showed nothing for an hour or
-    # more (12-03).
+    # s. The largest go first and take minutes each, so a count in the order
+    # handed out would show nothing for a long time.
     done, shown = 0, time.monotonic()
     print("o2n_shbuild: %scompiled 0 of %d" % (lab, len(reps)), flush=True)
     with cf.ThreadPoolExecutor(opts.j) as ex:
-        for fu in cf.as_completed([ex.submit(c.compile, j) for j in reps]):
+        # Saved results first: they take no time, so the time left is
+        # judged by the sources uam really compiles.
+        todo_c = []
+        for j, r in zip(reps, ex.map(c.reused, reps)):
+            if r:
+                comp[r[0]] = r[1:]
+                done += 1
+            else:
+                todo_c.append(j)
+        if done:
+            # The saved results counted at once: the first new source (the
+            # largest) can take minutes.
+            print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
+        left = TimeLeft([compile_cost(size[j["key"]]) for j in todo_c])
+        for fu in cf.as_completed([ex.submit(c.fresh, j) for j in todo_c]):
             key, rc, err, secs, note = fu.result()
             comp[key] = (rc, err, secs, note)
             done += 1
+            left.done(compile_cost(size[key]))
             now = time.monotonic()
             if done == len(reps) or now - shown >= 2:
                 shown = now
-                print("o2n_shbuild: %scompiled %d of %d" % (lab, done, len(reps)), flush=True)
+                print("o2n_shbuild: %scompiled %d of %d%s" % (lab, done, len(reps), left.text()),
+                      flush=True)
+
     save_learned(opts, c.changes.learned)
     if c.kept:
         print("o2n_shbuild: %s%d of %d sources kept from an earlier uam: its changes do not "
@@ -1306,6 +1423,29 @@ def txq_retry(opts, jobs, comp, fails, rounds=4):
         print("o2n_shbuild: textureSize retry %d: %d translated again, %d compile now" % (
             rnd + 1, len(todo), sum(comp[j["key"]][0] == 0 for j in ok)), flush=True)
     return retried
+
+
+SBUF_LIMIT = "exceeds the maximum number of SSBO binding points"
+
+
+def sbuf_retry(opts, jobs, comp, fails):
+    """A compute shader with more storage buffers than uam and deko3d bind
+    (16): Switch 2 compute shaders read their uniform buffers through global
+    memory too, each one a storage binding. Translated again with those reads
+    as uniform buffer reads ("ubo_table_cbuf"), which frees their bindings."""
+    todo = [j for j in jobs if j["stage"] == "cs" and not j.get("ubo_table_cbuf") and
+            j["key"] in comp and comp[j["key"]][0] != 0 and SBUF_LIMIT in comp[j["key"]][1]]
+    if not todo:
+        return set()
+    for j in todo:
+        j["ubo_table_cbuf"] = True
+    translate(opts, todo, fails)
+    save_jobs(opts, jobs)
+    ok = [j for j in todo if j["key"] not in fails]
+    compile_all(opts, comp, ok)
+    print("o2n_shbuild: storage binding retry: %d translated again, %d compile now" % (
+        len(todo), sum(comp[j["key"]][0] == 0 for j in ok)), flush=True)
+    return {j["key"] for j in todo}
 
 
 # --- second version (without the predicated block step) --------------------------
@@ -1492,9 +1632,16 @@ def main():
         translate(opts, again, fails)
         redo.update(j["key"] for j in again)
         save_jobs(opts, jobs)
+    clamped = layer_clamps(opts, jobs)
+    if clamped:
+        print("o2n_shbuild: %d shader(s) translated again clamping the layer of a pitch-linear "
+              "texture" % len(clamped), flush=True)
+        translate(opts, clamped, fails)
+        redo.update(j["key"] for j in clamped)
+        save_jobs(opts, jobs)
     comp = {}
     compile_all(opts, comp, [j for j in jobs if j["key"] not in fails])
-    retried = txq_retry(opts, jobs, comp, fails)
+    retried = txq_retry(opts, jobs, comp, fails) | sbuf_retry(opts, jobs, comp, fails)
     picked = second_version(opts, jobs, comp, fails, redo | retried) if opts.second else {}
     jobs = jobs + build_swaps(opts, jobs, comp, fails)
 
@@ -1519,6 +1666,8 @@ def main():
                         extra.append("textureSize types %s" % json.dumps(j.get("sampler_types")))
                     if j.get("image_formats"):
                         extra.append("image formats %s" % json.dumps(j["image_formats"]))
+                    if j.get("layer_clamp"):
+                        extra.append("layer clamp %s" % json.dumps(j["layer_clamp"]))
                     if k in picked:
                         extra.append("second version: %s" % picked[k])
                     res, det = "ok", "; ".join(["uam %.1f s" % secs] + extra)

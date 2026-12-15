@@ -1,10 +1,10 @@
 #pragma once
 
 /*
- * Word patches from a game's private profile: the per-game changes to game
- * code that the runtime cannot derive, such as a size the Switch 1 cannot
+ * Word patches from a game's profile: the per-game changes to game code
+ * that the runtime cannot derive, such as a size the Switch 1 cannot
  * provide, or a trap on a silent failure path. The values live only in the
- * private profile (pushed to the card's game.ini), never in runtime code.
+ * game profile (pushed to the card's game.ini), never in runtime code.
  *
  * One line per word:
  *   patch = <module>+0x<offset> 0x<old word> 0x<new word> [note]

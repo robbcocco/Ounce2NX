@@ -126,11 +126,9 @@ static void ring_bell(void)
  * never makes it do: there the NVN call runs in the calling thread. Woken, it
  * queues behind any busy thread of its own priority on its core, and Horizon
  * time-slices only priority 59 (mesosphere KScheduler), so it can wait until
- * that thread blocks. On the console, in the
- * gameplay freezes of 0.3-2.5 s the game's main thread (priority 44, core 0
- * only) was woken but not running while a loading worker it created on the
- * default core (also priority 44, core 0 only) ran. So the caller waits one
- * priority step higher: its wake-up preempts such a thread, and back at its
+ * that thread blocks: a game's main thread stays woken but not running while
+ * a loading worker of the same priority on its core runs. So the caller waits
+ * one priority step higher: its wake-up preempts such a thread, and back at its
  * own priority while running it keeps the core (a running thread whose
  * priority changes stays at the front of its queue, KPriorityQueue::
  * ChangePriority). Its priority is put back only if nothing changed it
@@ -245,6 +243,16 @@ bool o2n_gfx_stuck(void)
     return stuck();
 }
 
+int32_t o2n_gfx_boost(void)
+{
+    return boost_caller();
+}
+
+void o2n_gfx_unboost(int32_t prio)
+{
+    unboost_caller(prio);
+}
+
 bool o2n_gfx_busy(uint32_t *op)
 {
     *op = __atomic_load_n(&g_mb.op, __ATOMIC_RELAXED);
@@ -311,18 +319,26 @@ enum {
     H_VI_SET_VRR,
     H_VI_HDR_EXTENDED,
     H_VI_HDR_STANDARD,
+    H_VI_HDR_GAMUT,
+    H_VI_HDR_GAMUT_CLEAR,
+    H_VI_HDR_TONE,
+    H_VI_HDR_TONE_CLEAR,
+    H_VI_SWAP_EXT_CLEAR,
+    H_VI_HDR_STATUS,
+    H_VI_VRR_SUPPORTED,
     H_NV_INIT_CHECK,
     H_VI_BUFFER_MAX,
     H_VI_SWAP_EXT,
+    H_VI_VSYNC_EVENT,
     H_IMPLEMENTED,
 };
 
-static uint64_t g_called;
+static uint64_t g_called[(O2N_HOOK_TABLE_MAX + 63) / 64];
 
 static bool first_call(uint32_t idx)
 {
-    uint64_t bit = 1ULL << idx;
-    return !(__atomic_fetch_or(&g_called, bit, __ATOMIC_RELAXED) & bit);
+    uint64_t bit = 1ULL << (idx % 64);
+    return !(__atomic_fetch_or(&g_called[idx / 64], bit, __ATOMIC_RELAXED) & bit);
 }
 
 /* Logs who called hook idx the first time. fp is the hook's own frame, whose
@@ -352,7 +368,7 @@ static uint32_t open_layer(const char *from)
 
 /* The game's layer gets its first frame once, from the first hook that
    reaches the service thread: one black frame, so the layer has shown a
-   buffer before NVN takes its window, as on every hardware run so far. */
+   buffer before NVN takes its window. */
 static bool g_hook_colour_shown;
 
 static void show_hook_colour(const char *from)
@@ -397,10 +413,10 @@ static void hk_initialize_graphics(void *mem, size_t size)
 
 /* nv::InitCheck(). The SDK stops the game unless nv::InitializeGraphics has
    set the SDK's graphics state, which the hook above replaces and so never
-   sets. The Switch 2 movie library calls it before each video decoder (one
-   title stopped there on its opening movie). The check passes when the game
-   called nv::InitializeGraphics and the runtime's graphics started at boot;
-   otherwise the game stops, as with the SDK, and the log says why. */
+   sets. The Switch 2 movie library calls it before each video decoder. The
+   check passes when the game called nv::InitializeGraphics and the
+   runtime's graphics started at boot; otherwise the game stops, as with the
+   SDK, and the log says why. */
 static void hk_nv_init_check(void)
 {
     FIRST_CALL(H_NV_INIT_CHECK);
@@ -445,8 +461,8 @@ static uint32_t g_nvn_count;
 static uint32_t g_nvn_lock;
 static bool g_nvn_full_logged;
 
-/* The function pointer the game gets for an NVN name. No NVN function is
-   implemented yet: each name gets its own stub, which names the function and
+/* The function pointer the game gets for an NVN name: the runtime's function
+   (o2n_nvn_lookup), or else a stub of its own, which names the function and
    stops the game when it is called. */
 static void *hk_nvn_get_proc_address(const void *device, const char *name);
 static uint32_t g_nvn_real;
@@ -585,13 +601,12 @@ static uint32_t hk_vi_open_default_display(void **out)
 
 /* nn::vi::QueryDisplayBufferMaxResolution(BufferMaxResolution *, const
    Display *). The SDK answers only for its own default display and returns
-   0x272 for any other, so with the runtime's display a game never learned
+   0x272 for any other, so with the runtime's display a game cannot learn
    the largest buffer the screen takes. The answer is the picture the
    runtime presents: 1280x720, or 1920x1080 docked with docked_output =
    1080. The values (0 for 1280x720, 1 for 1920x1080; 2 and 3 for
-   2560x1440 and 3840x2160) are those one title's frame size code compares
-   against; it caps its frame size to the answer. Unverified against the
-   SDK's documentation. */
+   2560x1440 and 3840x2160) are those a game's frame size code compares
+   against; it caps its frame size to the answer. */
 static uint32_t hk_vi_buffer_max(uint32_t *out, const void *display)
 {
     FIRST_CALL(H_VI_BUFFER_MAX);
@@ -610,6 +625,42 @@ static uint32_t hk_vi_buffer_max(uint32_t *out, const void *display)
                  big ? "1920x1080" : "1280x720");
     }
     *out = v;
+    return 0;
+}
+
+/* nn::vi::GetDisplayVsyncEvent(SystemEventType *, Display *). The SDK
+   answers 0xc72 for any display but its own default one, leaving the event
+   unset, and a game may then wait on it whenever its frame interval is not
+   2 (60 fps). The runtime gets the default display's vsync event from vi and
+   attaches it to the game's event as the Switch 1 SDK does (AutoClear); the
+   runtime keeps the handle (not managed), so it is the same for every call. */
+typedef void (*AttachEventFn)(void *ev, uint32_t handle, bool managed, int clear_mode);
+static uint64_t g_attach_event;
+
+void o2n_gfx_set_attach_event(uint64_t fn)
+{
+    g_attach_event = fn;
+}
+
+static uint32_t hk_vi_vsync_event(void *ev, const void *display)
+{
+    FIRST_CALL(H_VI_VSYNC_EVENT);
+    if (display != &g_display) {
+        return 0xc72; /* the SDK's answer for a display that is not its default one */
+    }
+    if (!ev || !g_attach_event) {
+        O2N_ERR("nn::vi::GetDisplayVsyncEvent: %s",
+                ev ? "the game has no nn::os::AttachReadableHandleToSystemEvent" : "no event");
+        return RC_BAD_INPUT;
+    }
+    uint32_t handle = 0;
+    uint32_t rc = o2n_gfx_run(o2n_gfx_vsync_handle, &handle, O2N_GFX_OPEN_TIMEOUT_MS);
+    if (rc) {
+        O2N_ERR("nn::vi::GetDisplayVsyncEvent: no vsync event from vi (0x%x)", rc);
+        return rc;
+    }
+    ((AttachEventFn)(uintptr_t)g_attach_event)(ev, handle, false, 1);
+    O2N_INFO("nn::vi::GetDisplayVsyncEvent: the display's vsync event");
     return 0;
 }
 
@@ -688,12 +739,11 @@ static void hk_vi_set_vrr(void *display, bool enable)
 }
 
 /* nn::vi::SetLayerExtendedSwapInterval(Layer *, int, int): the Switch 2's
-   present rate of a layer. One title's engine calls it from its frame start
-   when the frame rate its scripts ask for (CGameEngine::SetFrameRate)
-   changes, with 1 and the new rate (30 in its 30 fps graphics mode).
-   Unhooked, the game's own SDK code would use the runtime's layer as an SDK
-   layer. The runtime paces presents itself (fps_limit), so the call only
-   logs its values (the first 8) and succeeds. */
+   present rate of a layer. A game calls it when its frame rate changes,
+   with 1 and the new rate. Unhooked, the game's own SDK code would use the
+   runtime's layer as an SDK layer. The runtime paces presents itself
+   (fps_limit), so the call only logs its values (the first 8) and
+   succeeds. */
 static uint32_t hk_vi_swap_ext(void *layer, int32_t a, int32_t b)
 {
     static uint32_t told;
@@ -701,6 +751,52 @@ static uint32_t hk_vi_swap_ext(void *layer, int32_t a, int32_t b)
         O2N_INFO("nn::vi::SetLayerExtendedSwapInterval(%s, %d, %d): the runtime paces "
                  "presents (fps_limit); logged only",
                  layer == (void *)&g_layer ? "the game's layer" : "another layer", a, b);
+    }
+    return 0;
+}
+
+/* nn::vi::ClearLayerExtendedSwapInterval(Layer *): back to the layer's
+   normal present rate. The SDK's version jumps through a pointer that is
+   0 on the Switch 1; the runtime paces presents itself (fps_limit), so it
+   only logs. */
+static void hk_vi_swap_ext_clear(void *layer)
+{
+    if (first_call(H_VI_SWAP_EXT_CLEAR)) {
+        O2N_INFO("nn::vi::ClearLayerExtendedSwapInterval(%s): the runtime paces presents "
+                 "(fps_limit); logged only",
+                 layer == (void *)&g_layer ? "the game's layer" : "another layer");
+    }
+}
+
+/* nn::vi::QueryDisplayHdrStatus(bool *, HdrOutputFormat *, uint16_t *, const
+   Display *) and QueryDisplayVrrSupported(bool *, const Display *). The SDK
+   answers only for its own display (0x272 for the runtime's). The Switch 1
+   puts out neither HDR nor VRR: both answer no. The format and the third
+   value are left as the game set them (no HDR output to describe). */
+static uint32_t hk_vi_hdr_status(bool *on, void *format, uint16_t *value, const void *display)
+{
+    (void)format;
+    (void)value;
+    (void)display;
+    if (!on) {
+        return RC_BAD_INPUT;
+    }
+    *on = false;
+    if (first_call(H_VI_HDR_STATUS)) {
+        O2N_INFO("nn::vi::QueryDisplayHdrStatus: no HDR output on the Switch 1");
+    }
+    return 0;
+}
+
+static uint32_t hk_vi_vrr_supported(bool *out, const void *display)
+{
+    (void)display;
+    if (!out) {
+        return RC_BAD_INPUT;
+    }
+    *out = false;
+    if (first_call(H_VI_VRR_SUPPORTED)) {
+        O2N_INFO("nn::vi::QueryDisplayVrrSupported: no VRR on the Switch 1");
     }
     return 0;
 }
@@ -724,6 +820,48 @@ static void hk_vi_hdr_standard(void *layer, uint16_t a, uint16_t b)
         O2N_INFO("nn::vi::SetLayerNextHdrStandardContentLuminanceRangeMetadata(%u, %u): no "
                  "Switch 1 counterpart (no HDR); ignored",
                  a, b);
+    }
+}
+
+/* The rest of the Switch 2's per-frame HDR metadata (content gamut, HDR to
+   SDR tone mapping). The SDK's versions go through the Switch 2 graphics
+   supervisor, which the runtime replaces: unhooked, they jump to address
+   0. */
+static void hk_vi_hdr_gamut(void *layer, int gamut)
+{
+    (void)layer;
+    if (first_call(H_VI_HDR_GAMUT)) {
+        O2N_INFO("nn::vi::SetLayerNextHdrContentGamutMetadata(%d): no Switch 1 counterpart (no "
+                 "HDR); ignored",
+                 gamut);
+    }
+}
+
+static void hk_vi_hdr_gamut_clear(void *layer)
+{
+    (void)layer;
+    if (first_call(H_VI_HDR_GAMUT_CLEAR)) {
+        O2N_INFO("nn::vi::ClearLayerNextHdrContentGamutMetadata: no Switch 1 counterpart (no "
+                 "HDR); ignored");
+    }
+}
+
+static void hk_vi_hdr_tone(void *layer, int mapping)
+{
+    (void)layer;
+    if (first_call(H_VI_HDR_TONE)) {
+        O2N_INFO("nn::vi::SetLayerNextHdrToSdrToneMappingMetadata(%d): no Switch 1 counterpart "
+                 "(no HDR); ignored",
+                 mapping);
+    }
+}
+
+static void hk_vi_hdr_tone_clear(void *layer)
+{
+    (void)layer;
+    if (first_call(H_VI_HDR_TONE_CLEAR)) {
+        O2N_INFO("nn::vi::ClearLayerNextHdrToSdrToneMappingMetadata: no Switch 1 counterpart "
+                 "(no HDR); ignored");
     }
 }
 
@@ -770,12 +908,32 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     [H_VI_HDR_STANDARD] = {"_ZN2nn2vi52SetLayerNextHdrStandardContentLuminanceRangeMetadataEP"
                            "NS0_5LayerEtt",
                            FN(hk_vi_hdr_standard)},
+    [H_VI_HDR_GAMUT] = {"_ZN2nn2vi35SetLayerNextHdrContentGamutMetadataEPNS0_5LayerENS0_15"
+                        "HdrContentGamutE",
+                        FN(hk_vi_hdr_gamut)},
+    [H_VI_HDR_GAMUT_CLEAR] = {"_ZN2nn2vi37ClearLayerNextHdrContentGamutMetadataEPNS0_5LayerE",
+                              FN(hk_vi_hdr_gamut_clear)},
+    [H_VI_HDR_TONE] = {"_ZN2nn2vi39SetLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerENS0_14"
+                       "HdrToneMappingE",
+                       FN(hk_vi_hdr_tone)},
+    [H_VI_HDR_TONE_CLEAR] = {"_ZN2nn2vi41ClearLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerE",
+                             FN(hk_vi_hdr_tone_clear)},
+    [H_VI_SWAP_EXT_CLEAR] = {"_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE",
+                             FN(hk_vi_swap_ext_clear)},
+    [H_VI_HDR_STATUS] = {"_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7"
+                         "DisplayE",
+                         FN(hk_vi_hdr_status)},
+    [H_VI_VRR_SUPPORTED] = {"_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE",
+                            FN(hk_vi_vrr_supported)},
     [H_NV_INIT_CHECK] = {"_ZN2nv9InitCheckEv", FN(hk_nv_init_check)},
     [H_VI_BUFFER_MAX] = {"_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEP"
                          "KNS0_7DisplayE",
                          FN(hk_vi_buffer_max)},
     [H_VI_SWAP_EXT] = {"_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii",
                        FN(hk_vi_swap_ext)},
+    [H_VI_VSYNC_EVENT] = {"_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7"
+                          "DisplayE",
+                          FN(hk_vi_vsync_event)},
 
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
        guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever
@@ -811,6 +969,7 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
      "ConfigE",
      FN(o2n_s2_stpl_open_matchmake)},
     {"_ZN2nn10streamplay12CloseSessionEv", FN(o2n_s2_stpl_close_session)},
+    {"_ZN2nn10streamplay23GetGuestNpadJoyHoldTypeEv", FN(o2n_s2_stpl_guest_hold)},
     {"_ZN2nn10streamplay14StartStreamingEv", MISSING},
     {"_ZN2nn10streamplay13GetGuestNsaIdEPNS_7account23NetworkServiceAccountIdENS0_7GuestIdE",
      MISSING},
@@ -822,6 +981,8 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     {"_ZN2nn3hid13GetJcmsHandleERKjRKNS0_8JcmsTypeE", FN(o2n_s2_jcms_handle)},
     {"_ZN2nn3hid9StartJcmsERKNS0_10JcmsHandleE", FN(o2n_s2_jcms_start)},
     {"_ZN2nn3hid12GetJcmsStateEPNS0_9JcmsStateERKNS0_10JcmsHandleE", FN(o2n_s2_jcms_state)},
+    {"_ZN2nn3hid13GetJcmsStatesEPNS0_9JcmsStateEiRKNS0_10JcmsHandleE", FN(o2n_s2_jcms_states)},
+    {"_ZN2nn3hid8StopJcmsERKNS0_10JcmsHandleE", FN(o2n_s2_jcms_stop)},
     {"_ZN2nn3hid16InitializeNmouseEPvmii", FN(o2n_s2_nmouse_initialize)},
     {"_ZN2nn3hid14FinalizeNmouseEv", FN(o2n_s2_nmouse_finalize)},
     {"_ZN2nn3hid26SetMergedNmouseSourceTypesENS_4util10BitFlagSetILi32ENS0_10NmouseTypeEEE",
@@ -875,4 +1036,5 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
 
 const uint32_t g_o2n_gfx_hook_count = O2N_ARRAY_SIZE(g_o2n_gfx_hooks);
 
-_Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= 64, "first-call bits are a uint64_t");
+_Static_assert(O2N_ARRAY_SIZE(g_o2n_gfx_hooks) <= O2N_HOOK_TABLE_MAX,
+               "first-call bits and the installers' flag arrays hold O2N_HOOK_TABLE_MAX");

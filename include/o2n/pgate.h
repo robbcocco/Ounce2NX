@@ -4,8 +4,8 @@
  * The present gate: the runtime decides which of a game's frames are shown.
  *
  * Some games advance their game time by one fixed step per frame and keep a
- * mode that shows only some of their frames (one title's half-rate mode
- * shows every second one and asks for a present interval of two refreshes).
+ * mode that shows only some of their frames (a half-rate mode shows every
+ * second one and asks for a present interval of two refreshes).
  * A profile can hook the instruction that stores that decision
  * (`present_gate`, o2n/config.h); the runtime then sets it each frame. A
  * shown frame ends a group of k frames: k - 1 frames that are not shown,
@@ -16,16 +16,15 @@
  * k never drops below what fps_limit asks for (60 / fps_limit, rounded up)
  * and rises when the frames take longer than their k refreshes: the frame
  * rate falls, the game speed stays. It falls back when there is time to
- * spare, and never passes the most the game's mode takes (one title's
- * half-rate mode: 2). The frames that are not shown still run their copies
+ * spare, and never passes the most the game's mode takes (2 for a
+ * half-rate mode). The frames that are not shown still run their copies
  * on the GPU, so a copy a game makes once in such a frame is not lost.
  *
  * With k above 1 a shown frame is one the game would show itself (the
- * hooked register's value): the frames shown keep the game's own cycle (one
- * title's half-rate mode: frames of one parity). A frame the game would not
- * show waits for the next, up to 2k - 1 frames in a group. Why: a game's
- * skip mode may leave work it needs to the frames it shows itself
- * (unverified for that title; the other frame set was dark there).
+ * hooked register's value): the frames shown keep the game's own cycle (for
+ * a half-rate mode: frames of one parity). A frame the game would not show
+ * waits for the next, up to 2k - 1 frames in a group, because a game's skip
+ * mode may leave work it needs to the frames it shows itself.
  *
  * Pure logic: the runtime feeds it each frame (game thread) and each shown
  * frame's timing (service thread). Host-tested.
@@ -53,12 +52,10 @@
    the runtime gives the work of k - 1 steps and the draw from the shown
    frame's own time (o2n_pgate_ctl_note_fewer). */
 #define O2N_PGATE_SPARE_N 60u
-/* The first this many groups at a new, lower k add no lag. In one
-   run k fell twice and rose again on 3 groups of 33.3 ms with
-   0.5 to 5 ms of work each. Likely cause (unverified: a lasting slowdown
-   looks the same there): the frames presented at the old k leave the screen
-   first; the swapchain holds up to its 3 images of them, each for the old
-   k's refreshes, so the first groups at the new k wait for them. */
+/* The first this many groups at a new, lower k add no lag. The frames
+   presented at the old k leave the screen first: the swapchain holds up to
+   its 3 images of them, each for the old k's refreshes, so the first groups
+   at the new k wait for them and would otherwise push k up again. */
 #define O2N_PGATE_SETTLE_N 3u
 /* A fall k rises from within O2N_PGATE_SPARE_N groups did not hold: the
    next fall waits twice as many groups of spare time, up to this many

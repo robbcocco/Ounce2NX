@@ -234,6 +234,10 @@ static const Info g_info[] = {
     {0x14, 8},                               /* COMMAND_BUFFER_CONTROL_ALIGNMENT */
     /* 0x15 COMMAND_BUFFER_MIN_COMMAND_SIZE: g_cmd_min (o2n_nvn_device_info). */
     {0x16, 256},                             /* COMMAND_BUFFER_MIN_CONTROL_SIZE */
+    {0x17, 18432},                           /* SHADER_SCRATCH_MEMORY_SCALE_FACTOR_MINIMUM:
+                                                12 SMs x 48 warps x 32 threads (T239) */
+    {0x18, 18432},                           /* ..._RECOMMENDED (the runtime runs its own
+                                                scratch; the game's stays untouched) */
     {0x19, 4096},                            /* SHADER_SCRATCH_MEMORY_ALIGNMENT */
     {0x1A, 16384},                           /* SHADER_SCRATCH_MEMORY_GRANULARITY */
     {0x1B, 16},                              /* MAX_TEXTURE_ANISOTROPY */

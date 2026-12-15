@@ -394,7 +394,9 @@ namespace Ryujinx.Graphics.Shader.Translation
                 GpuAccessor.QueryHostNegatedFloatCompareIsUnordered(),
                 // Ounce2NX: as BindlessElimination.GenerateBindlessAccess sizes the pool arrays
                 GpuAccessor.QueryHostBindlessPoolHandles() ? Math.Max(BindlessToArray.MinimumArrayLength, GpuAccessor.QueryTextureArrayLengthFromPool()) : 0,
-                GpuAccessor.QueryHostBindlessPoolHandles() ? Math.Max(BindlessToArray.MinimumArrayLength, GpuAccessor.QuerySamplerArrayLengthFromPool()) : 0);
+                GpuAccessor.QueryHostBindlessPoolHandles() ? Math.Max(BindlessToArray.MinimumArrayLength, GpuAccessor.QuerySamplerArrayLengthFromPool()) : 0,
+                GpuAccessor.QueryHostLoopGuard(),
+                GpuAccessor.QueryHostGeometryShaderPassthroughPragma());
 
             CodeGenParameters parameters = new CodeGenParameters(attributeUsage, definitions, resourceManager.Properties, hostCapabilities, GpuAccessor, Options.TargetApi);
 

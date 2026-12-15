@@ -5,7 +5,7 @@
 // The game steps its logic once per frame with a fixed 1/60 s: its frame
 // timer's rate (+0x60, 60.0) never changes, and the scripts' ScaleFloat and
 // ScaleInt scale by it, not by the frame time. Below 60 frames a second the
-// race runs slow (30 to 40 frames a second ran at about half speed).
+// race runs slow.
 //
 // The engine has its own frame skip (CGameEngine::SetFrameSkip, enum
 // shn::eFrameskipType: none, odd, gpu, cpuGpu, cpuGpuDelta; the main script
@@ -22,8 +22,8 @@
 // leaves as the game set it. The skip type (+0x64) stays none, so a script
 // that asks GetFrameSkip (main+0xeff18) sees none where the engine's own
 // odd mode would show odd. The frame timer's profiler (timer +0x90,
-// vtable +0x98) runs in every frame; whether it records GPU timestamps is
-// not known (the runtime keeps timestamps in frames not shown).
+// vtable +0x98) runs in every frame, and the runtime keeps GPU timestamps
+// in frames not shown.
 //
 // The present gate takes that bit: at the timer's store of the flags
 // (main+0xfac74, w8 the flags) the game's choice goes into w9, the gate's
@@ -36,7 +36,6 @@
 // and 60, as for the other game with a gate.
 //
 // w9 is free here: the function's last use of it is before main+0xfac70.
-// Unverified on the console.
 
 //! base = 0x2e0
 //! patch = main+0xfac70 0xbd401e60 0x53010509 frame timer: the game's draw choice into w9

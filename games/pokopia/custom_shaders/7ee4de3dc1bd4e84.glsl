@@ -1,6 +1,6 @@
 // Replacement for d06d59e6c72d4cde, a second build of the vertical ambient
-// occlusion blur, same translated code as 789a40674610fc67, never seen drawn
-// (shader_swap in patches/75-ambient-occlusion.ini, ao:off): writes 1. The
+// occlusion blur, same translated code as 789a40674610fc67 (shader_swap in
+// patches/75-ambient-occlusion.ini, ao:off): writes 1. The
 // original divides a weighted sum of its input by the sum of the same
 // weights (the centre weighs 1), so with the no-occlusion input of 1 it
 // writes 1 too. Same bindings as the original; none of them is read.

@@ -5,7 +5,7 @@
  * file) written to the card by the launcher's main thread, one piece of at
  * most O2N_DIAGFILE_STEP bytes each supervisor tick (o2n_diagfile_tick). The
  * graphics service thread that made the data never waits for the SD card:
- * written there, a 2 MiB screen dump held the game 5.8 to 7.6 s (Pokopia).
+ * written there, a 2 MiB screen dump would hold the game for seconds.
  *
  * The maker fills an O2nDiagFile, posts it and keeps the memory it names
  * unchanged until o2n_diagfile_busy says the file is done. The writer only

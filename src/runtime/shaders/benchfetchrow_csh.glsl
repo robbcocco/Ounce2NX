@@ -1,7 +1,7 @@
 #version 460
 // GPU bench (src/runtime/nvn_bench.c, fetch_bench): benchfetchbuf_csh.glsl's
-// light loop over 2D rows of 16384 texels of a pitch-linear image, as
-// shaders translated before texel buffer fetches read long texel buffers.
+// light loop over 2D rows of 16384 texels of a pitch-linear image: long
+// texel buffers read without texel buffer fetches.
 
 layout (local_size_x = 64) in;
 layout (binding = 0) uniform sampler2D list;   // 32-bit integers, rows of 16384

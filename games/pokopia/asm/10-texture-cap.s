@@ -5,48 +5,36 @@
 // x4 = its extended header or 0, w3 = the caller's cap as log2 of the
 // longest side) leaves out the levels above a size cap for every texture
 // with two or more levels. Each resource's properties overwrite the callers'
-// cap with their own (none, 0x7fffffff), and without a cap the game ran out
-// of memory between the menu and the world (run 30, 18 November). At both
-// places the loader reads that cap (main+0x1797bf4, main+0x1797c08: "mov
-// w8,#0x7fffffff", then "cmp w3,w8"), the code here sets w3 and goes on
-// where the loader cuts the chain (main+0x1797c14). w0 (the levels left out
-// so far), x1 and x4 stay; w8..w14 are free there.
+// cap with their own (none, 0x7fffffff), and without a cap the game runs out
+// of memory between the menu and the world. At both places the loader
+// reads that cap (main+0x1797bf4, main+0x1797c08: "mov w8,#0x7fffffff",
+// then "cmp w3,w8"), the code here sets w3 and goes on where the loader
+// cuts the chain (main+0x1797c14). w0 (the levels left out so far), x1 and
+// x4 stay; w8..w14 are free there.
 //
 // The cap is the Texture detail row's: 128 (the default), 256 or 512 on
-// the longest side, or Full, the game's own code (no cap). The textures
-// with levels of a world scene took 99 MiB at 128, and about
-// 420 MiB were free in the world. 256 needs about three times as much: it
-// ran, slower and with less memory free. 512 (about 900 MiB)
-// and Full (about 2.9 GB) most likely run out of memory. They are choices
-// for the player, never the default.
+// the longest side, or Full, the game's own code (no cap). A world scene's
+// textures with levels take about 100 MiB at 128 and about three times
+// that at 256. 512 (about 900 MiB) and Full (about 2.9 GB) may not fit in
+// memory. They are choices for the player, never the default.
 //
 // Two steps between them: "256 colour" (BC1 and BC7 at 256, the rest at
 // 128, about 215 MiB) and "512 colour" (BC1 and BC7 at 512, the rest at
-// 256, about 635 MiB). The estimates scale the measured 99 MiB by the
-// first texture of each of the game's G1T files. BC1 (G1T format 0x60)
-// and BC7 (0x66) hold most of the game's colour pictures: of 250 random
-// textures of each, from 7 and 8 files, colour pictures held 71% (BC1)
-// and 61% (BC7) of the bytes this step adds, grey or one-channel ones
-// (masks, grey pictures) the rest. BC5 (0x64) holds normal maps (three of
-// four samples), BC4 (0x63) one-channel masks, BC6H (0x65) HDR sky
-// pictures (decoded 10 December). Two exceptions to the cap cost little
-// memory:
+// 256, about 635 MiB). The game's BC1 (G1T format 0x60) and BC7 (0x66)
+// textures are mostly colour pictures, the rest grey or one-channel masks.
+// BC5 (0x64) holds normal maps, BC4 (0x63) one-channel masks, BC6H (0x65)
+// HDR sky pictures. Two exceptions to the cap cost little memory:
 // - Uncompressed RGBA8 textures (G1T format 0x0a) get at least 512. The
-//   game keeps its world textures block-compressed. Of its files with an
-//   RGBA8 texture with levels first, 17 are the sky's (sets of four
-//   2048x256 cloud strips, 1024x1024 sky domes, 512x512 star sprites, a
-//   horizon gradient) and 18 hold grey effect masks (smoke puffs, a
-//   sparkle, ripple lines; four of 2048x2048, one of them cloud-shaped
-//   blobs). A world frame held 16 RGBA8 textures with
-//   levels: at most 19 MiB with this rule, 1 MiB at 128. All of them at
-//   once: about 50 MiB more.
+//   game keeps its world textures block-compressed. Its RGBA8 textures
+//   with levels are the sky's (2048x256 cloud strips, 1024x1024 sky domes,
+//   512x512 star sprites, a horizon gradient) and grey effect masks (smoke
+//   puffs, a sparkle, ripple lines). All of them at once take about 50 MiB
+//   more.
 // - A texture 4:1 or longer gets the cap on its shortest side, its longest
-//   side at most 1024. A cap on the longest side cut the cloud strips
-//   16 times each way to 128x16; each sky cloud was then 5 by 3 texels,
-//   blocky on screen in draw dumps. Now
-//   1024x128 at most; the runtime's Texture size setting may cut them
-//   further (512 on the longest side by default). Twelve other textures
-//   with levels are this long; together under 1 MiB.
+//   side at most 1024. A cap on the longest side would cut the cloud strips
+//   16 times each way to 128x16, and each sky cloud would be a few blocky
+//   texels. The runtime's Texture size setting may cut them further. A few
+//   other textures with levels are this long, together under 1 MiB.
 // The caller's cap stays when it is smaller.
 
 //! base = 0xb80

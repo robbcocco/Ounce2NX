@@ -237,7 +237,7 @@ void o2n_render_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, siz
     o2n_scene_choice(gi, cfg, &sc);
     if (sc.rw == O2N_OUTPUT_WIDTH && sc.rh == O2N_OUTPUT_HEIGHT) {
         o2n_strlcpy(out, "Lower: lighter, blurrier", outsz);
-    } else if (sc.upscaler) {
+    } else if (sc.pw != sc.rw) {
         o2n_strlcpy(out, "3D only, text stays sharp", outsz);
     } else if (runtime_upscalers(gi)) {
         o2n_strlcpy(out, "Text gets stretched too", outsz);
@@ -326,7 +326,9 @@ bool o2n_upscale_inactive(const O2nGameInfo *gi, const O2nConfig *cfg)
         return o2n_present_upscale(gi, cfg) != O2N_UP_NONE && sc.rw == O2N_OUTPUT_WIDTH &&
                sc.rh == O2N_OUTPUT_HEIGHT;
     }
-    return sc.upscaler && !sc.cap && !sc.dyn;
+    /* At full size an upscaler has nothing to do, unless the game always
+       upscales. */
+    return sc.upscaler && !sc.cap && !sc.dyn && !gi->upscale_always;
 }
 
 void o2n_upscale_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, size_t outsz)
@@ -349,6 +351,8 @@ void o2n_upscale_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, si
         o2n_strlcpy(out, "Sharpest, heaviest", outsz);
     } else if (k < 0 && full && sc.dyn) {
         o2n_strlcpy(out, "Drops get a plain stretch", outsz);
+    } else if (k < 0 && full && gi->upscale_always) {
+        o2n_strlcpy(out, "Plain stretch", outsz);
     } else if (k < 0 && full) {
         o2n_snprintf(out, outsz, "No effect at %ux%u", O2N_OUTPUT_WIDTH,
                      O2N_OUTPUT_HEIGHT);
@@ -359,6 +363,8 @@ void o2n_upscale_note(const O2nGameInfo *gi, const O2nConfig *cfg, char *out, si
                      O2N_OUTPUT_HEIGHT);
     } else if (gi->option[k].note[0]) {
         o2n_strlcpy(out, gi->option[k].note, outsz);
+    } else if (gi->upscale_always) {
+        o2n_strlcpy(out, "Upscales the 3D", outsz);
     } else {
         o2n_strlcpy(out, "3D only, text stays sharp", outsz);
     }
@@ -490,18 +496,20 @@ void o2n_config_prune_options(O2nConfig *cfg, const O2nGameInfo *gi)
 }
 
 /* A game whose frames are shown for whole refreshes each: with a present
-   gate, or with frame steps alone. */
+   gate, with frame steps alone, or with its own frame rate steps
+   (scene_size interval: 60, 30, as the gated games' max2). */
 static bool by_refresh(const O2nGameInfo *gi)
 {
-    return gi && (gi->has_present_gate || gi->has_frame_steps);
+    return gi && (gi->has_present_gate || gi->has_frame_steps || o2n_scene_interval(gi));
 }
 
 /* For such a game: the largest k whose rate is a choice (the gate's most,
-   or without a gate the most steps). */
+   without a gate the most steps, else 2). */
 static uint32_t gate_k_top(const O2nGameInfo *gi)
 {
-    uint32_t k = o2n_pgate_k_max(gi->has_present_gate ? gi->present_gate_kmax
-                                                      : gi->frame_steps_kmax);
+    uint32_t k = gi->has_present_gate  ? o2n_pgate_k_max(gi->present_gate_kmax)
+                 : gi->has_frame_steps ? o2n_pgate_k_max(gi->frame_steps_kmax)
+                                       : 2u;
     while (k > 1 && 60u / k < O2N_FPS_LIMIT_MIN) {
         k--;
     }
