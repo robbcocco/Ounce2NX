@@ -13,6 +13,7 @@
 #include <switch.h>
 #include <sys/stat.h>
 
+#include "o2n/heapalias.h"
 #include "o2n/config.h"
 #include "o2n/gamelog.h"
 #include "o2n/gate.h"
@@ -46,15 +47,18 @@ static void op_hold(void *ctx, uint64_t a, uint64_t a_size, uint64_t b, uint64_t
 
 /* Memory state Normal (5: heap and MapPhysicalMemory memory), read-write,
    no attribute: what svcMapProcessCodeMemory takes as its source (kernel
-   source, KPageTableBase::MapCodeMemory). */
+   source, KPageTableBase::MapCodeMemory). In the heap as code-memory
+   aliases (o2n/heapalias.h) state 9 too: op_map maps the memory behind it. */
 static bool op_plain(void *ctx, uint64_t addr, uint64_t size)
 {
     (void)ctx;
     for (uint64_t at = addr; at < addr + size;) {
         MemoryInfo mi;
         u32 pi;
-        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.type != 0x05 || mi.perm != Perm_Rw ||
-            mi.attr != 0) {
+        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) ||
+            (mi.type != 0x05 &&
+             !(mi.type == MemType_ModuleCodeMutable && o2n_heap_inside(at, 1))) ||
+            mi.perm != Perm_Rw || mi.attr != 0) {
             if (g_plain_logged++ < 4) {
                 O2N_ERR("ldr:ro: 0x%lx: memory 0x%lx..0x%lx has state 0x%x, perm %u, attr 0x%x; "
                         "a module's memory must be plain read-write (0x5, 3, 0)",
@@ -118,12 +122,28 @@ static uint64_t op_find(void *ctx, uint64_t size)
     return (uint64_t)(uintptr_t)virtmemFindCodeMemory(size, CODE_GUARD);
 }
 
+/* A source in the aliased heap is taken back from the game's address and
+   mapped from the memory behind it (o2n_heap_lend), which the kernel takes
+   as plain memory; on a failure, or when the module is unmapped, it is shown
+   at the game's address again. While the module is mapped the source cannot
+   be touched, as on the Switch. */
 static uint32_t op_map(void *ctx, uint64_t dst, uint64_t src, uint64_t size)
 {
     (void)ctx;
     uint32_t rc;
     Handle self = o2n_loader_self(&rc);
-    return self ? svcMapProcessCodeMemory(self, dst, src, size) : rc;
+    if (!self) {
+        return rc;
+    }
+    uint64_t from = o2n_heap_lend(src, size, &rc);
+    if (!from) {
+        return rc;
+    }
+    rc = svcMapProcessCodeMemory(self, dst, from, size);
+    if (rc && from != src) {
+        o2n_heap_reshow(src, size);
+    }
+    return rc;
 }
 
 static uint32_t op_unmap(void *ctx, uint64_t dst, uint64_t src, uint64_t size)
@@ -131,7 +151,17 @@ static uint32_t op_unmap(void *ctx, uint64_t dst, uint64_t src, uint64_t size)
     (void)ctx;
     uint32_t rc;
     Handle self = o2n_loader_self(&rc);
-    return self ? svcUnmapProcessCodeMemory(self, dst, src, size) : rc;
+    if (!self) {
+        return rc;
+    }
+    uint64_t from = o2n_heap_b(src);
+    rc = svcUnmapProcessCodeMemory(self, dst, from, size);
+    if (!rc && from != src) {
+        /* The module is gone either way: a failed show is counted
+           (o2n_heap_reshow) and healed by the next touch. */
+        o2n_heap_reshow(src, size);
+    }
+    return rc;
 }
 
 static uint32_t op_protect(void *ctx, uint64_t addr, uint64_t size, uint32_t perm)

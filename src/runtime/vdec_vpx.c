@@ -20,8 +20,7 @@
 #include "vpx/vp8dx.h"
 #include "vpx/vpx_decoder.h"
 
-/* libvpx's stack need on this build is not measured: as the movie decoder's
-   worker. From the newlib heap. */
+/* The same stack as the movie decoder's worker, from the newlib heap. */
 #define WORKER_STACK (1u << 20)
 #define WORKER_PRIO 0x2C /* the game's default thread priority */
 #define WORKER_CORES 0x7

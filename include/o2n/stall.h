@@ -5,10 +5,10 @@
  * frames and then presents none for 15 s, the log gets what the game was
  * doing: the SVCs of the last status interval, the NVN service calls and
  * GPU progress, and every game thread's registers and frame chain. Again
- * one minute later if it still presents nothing. While it does present, with
- * the diagnostics setting, the same report as a sample 60 s and 150 s
- * (game.ini stall_samples) after its first frame, for a game
- * that keeps showing one screen. At most four reports a run.
+ * one minute later if it still presents nothing. While it does present,
+ * with the diagnostics setting, the same report as a sample 60 s and 150 s
+ * (game.ini stall_samples) after its first frame, for a game that keeps
+ * showing one screen. At most four reports per boot.
  */
 
 #include <stdint.h>
@@ -28,8 +28,20 @@ void o2n_stall_set_main(uint64_t tid);
 /* Supervisor loop (every 100 ms): when the game has presented nothing for
    300 ms, 1 s and 3 s, logs what the graphics service thread, the game's
    busy threads, its main thread and the presenting thread are doing (a
-   freeze sample), up to 6 in each 600 frames and 60 a run. */
+   freeze sample), up to 6 in each 600 frames and 60 per boot. The starvation
+   relief has a thread of its own (o2n_stall_relief_start). */
 void o2n_stall_gap_tick(void);
+/* Boot, with diagnostics: checks on this console that the starvation relief
+   (stall.c: while no frame comes, game threads that keep their cores are
+   paused for 2 ms after every 20, longer while it lasts) lets a thread below
+   a spinning one run. */
+void o2n_stall_relief_self_test(void);
+/* Supervisor start: the starvation relief's thread at `prio` (above the
+   supervisor), so its looks every 20 ms do not wait for the supervisor's
+   rounds. */
+void o2n_stall_relief_start(int prio);
+/* Pauses starvation relief made so far (a log figure; any thread). */
+uint64_t o2n_stall_relief_pauses(void);
 /* How long the supervisor loop may wait before its next tick: 5 ms while a
    freeze profile samples (from 100 ms into a frame the game's busy threads
    are sampled every 5 ms; long frames in a row share one profile, and once

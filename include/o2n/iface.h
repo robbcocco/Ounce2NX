@@ -3,8 +3,8 @@
 /*
  * Service interfaces the runtime knows command by command.
  *
- * On hardware, Switch 1 am answered a command it does not have by closing the
- * game's whole session (appletOE command 10, IApplicationProxy command 60),
+ * Switch 1 am answers a command it does not have by closing the game's
+ * whole session (appletOE command 10, IApplicationProxy command 60),
  * which takes every am object of the game with it. So for the interfaces
  * listed here, each command is classified:
  *

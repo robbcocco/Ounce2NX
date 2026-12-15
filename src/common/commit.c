@@ -51,6 +51,8 @@ bool o2n_commit_init(O2nCommit *c, uint64_t base, uint64_t cap, uint32_t shift,
     c->map = map;
     c->holes = 0;
     c->reclaimed = 0;
+    c->zrec = 0;
+    c->filling = 0;
     return true;
 }
 
@@ -74,6 +76,11 @@ static bool bit_set(const O2nCommit *c, uint64_t idx)
 bool o2n_commit_mapped(const O2nCommit *c, uint64_t addr)
 {
     return o2n_commit_inside(c, addr) && bit_set(c, (addr - c->base) >> c->shift);
+}
+
+static uint32_t zrec(const O2nCommit *c, uint64_t idx)
+{
+    return c->zrec ? __atomic_load_n(&c->zrec[idx], __ATOMIC_ACQUIRE) : 0;
 }
 
 static bool hole_set(const O2nCommit *c, uint64_t idx)
@@ -142,16 +149,38 @@ uint32_t o2n_commit_try_range(O2nCommit *c, uint64_t addr, uint64_t size, uint64
     for (uint64_t idx = first; idx <= last; idx++) {
         uint64_t chunk = c->base + (idx << c->shift);
         if (bit_set(c, idx)) {
+            if (zrec(c, idx)) {
+                uint32_t rc = c->zin(chunk); /* compressed: brought back */
+                if (rc) {
+                    *failed = chunk;
+                    return rc;
+                }
+                continue;
+            }
             if (!hole_set(c, idx)) {
+                /* Another thread may be filling a hole here: its bit is
+                   clear before its map is done, and the kernel must not
+                   get a page that is still missing. */
+                if (__atomic_load_n(&c->filling, __ATOMIC_ACQUIRE)) {
+                    uint32_t rc = c->map(chunk, 1ULL << c->shift);
+                    if (rc) {
+                        *failed = chunk;
+                        return rc;
+                    }
+                }
                 continue;
             }
             /* Cleared first: a reclaim that unmaps pages meanwhile marks the
-               chunk again after its unmap. */
+               chunk again after its unmap. Counted as filling before. */
             uint64_t bit = 1ULL << (idx % 64);
+            __atomic_add_fetch(&c->filling, 1, __ATOMIC_SEQ_CST);
             __atomic_fetch_and(&c->holes[idx / 64], ~bit, __ATOMIC_ACQ_REL);
             uint32_t rc = c->map(chunk, 1ULL << c->shift);
             if (rc) {
                 mark_hole(c, idx);
+            }
+            __atomic_sub_fetch(&c->filling, 1, __ATOMIC_RELEASE);
+            if (rc) {
                 *failed = chunk;
                 return rc;
             }
@@ -188,7 +217,9 @@ uint64_t o2n_commit_unmapped(const O2nCommit *c, uint64_t addr, uint64_t size)
     uint64_t last = (hi - 1 - c->base) >> c->shift;
     uint64_t n = 0;
     for (uint64_t idx = first; idx <= last; idx++) {
-        n += !bit_set(c, idx) || hole_set(c, idx);
+        uint32_t z = zrec(c, idx);
+        /* on probation: a touch shows it again, no memory needed */
+        n += !bit_set(c, idx) || hole_set(c, idx) || (z && z != O2N_ZREC_PROBE);
     }
     return n << c->shift;
 }
@@ -200,9 +231,19 @@ uint32_t o2n_commit_drop(O2nCommit *c, uint64_t addr, O2nCommitMapFn unmap)
     }
     uint64_t idx = (addr - c->base) >> c->shift;
     uint64_t bit = 1ULL << (idx % 64);
+    if (zrec(c, idx)) {
+        c->zdrop(idx); /* its content is not needed: the copy goes */
+    }
     uint64_t old = __atomic_fetch_and(&c->bitmap[idx / 64], ~bit, __ATOMIC_ACQ_REL);
     if (!(old & bit)) {
         return 0;
+    }
+    /* RAM compression may have marked the chunk busy before the mark was
+       cleared (it checks the mark after its busy mark, o2n/zram.h): waited
+       for, so that its memory is not given back under it. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (zrec(c, idx)) {
+        c->zdrop(idx);
     }
     uint64_t chunk = c->base + (idx << c->shift);
     uint32_t rc = unmap(chunk, 1ULL << c->shift);
@@ -289,7 +330,7 @@ O2nReclaimResult o2n_commit_reclaim(O2nCommit *c, uint64_t addr, uint64_t size,
         return O2N_RECLAIM_BUSY;
     }
     bool whole = size == chunk;
-    if ((!whole && !c->holes) || !ops->plain(addr, size)) {
+    if ((!whole && !c->holes) || zrec(c, (addr - c->base) >> c->shift) || !ops->plain(addr, size)) {
         return O2N_RECLAIM_BUSY;
     }
     if (ops->protect(addr, size, false)) {
@@ -422,6 +463,9 @@ uint32_t o2n_commit_release(O2nCommit *c, O2nCommitMapFn unmap)
     for (uint64_t idx = 0; idx < chunks; idx++) {
         if (!bit_set(c, idx)) {
             continue;
+        }
+        if (zrec(c, idx)) {
+            c->zdrop(idx);
         }
         uint32_t rc = unmap(c->base + (idx << c->shift), 1ULL << c->shift);
         if (rc && !first_rc) {

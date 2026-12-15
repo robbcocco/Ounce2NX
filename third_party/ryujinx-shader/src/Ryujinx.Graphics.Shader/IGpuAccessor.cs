@@ -49,6 +49,34 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Ounce2NX: a compute shader's loads through its uniform buffer address table in c[0] read that uniform buffer as a constant buffer (bank
+        /// NxFirstUniformSlot + slot) instead of taking a storage buffer binding, for shaders that would need more storage bindings than the host has.
+        /// </summary>
+        bool QueryComputeUniformTableAsConstant()
+        {
+            return false;
+        }
+
+        /// <summary>
+        /// Ounce2NX: raw global memory (GlobalToStorage.TryGenerateRawStorageOp) is read and written in one more storage buffer the host binds, the window
+        /// (sentinel slot, offset 2), at the moved address's low word, instead of through a physical pointer: GLSL has none. The host's table deltas then move
+        /// an address to its offset in the window.
+        /// </summary>
+        bool QueryHostRawWindow()
+        {
+            return false;
+        }
+
+        /// <summary>
+        /// Ounce2NX: array samples of the texture at this handle read layer 0: it is pitch-linear (one layer), and Switch 2 hardware clamps the
+        /// layer to it; the Switch 1 does not and reads past it.
+        /// </summary>
+        bool QueryTextureClampLayer(int handle)
+        {
+            return false;
+        }
+
+        /// <summary>
         /// NVN2 (Switch 2) graphics stages: the stage's own constant bank, c[25 + stage index], which holds the buffer entries the game pushes into graphics push block
         /// 1 + stage index; the translator maps it onto that block of c[24] (AStageBlock). -1 for other shaders.
         /// </summary>
@@ -282,6 +310,16 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Ounce2NX: queries host about whether every loop ends after LoopGuardRounds rounds, so a loop whose bound or
+        /// exit comes from memory that reads differently on the host cannot keep the GPU busy for good.
+        /// </summary>
+        /// <returns>True to give each loop a round counter</returns>
+        bool QueryHostLoopGuard()
+        {
+            return false;
+        }
+
+        /// <summary>
         /// Queries host about whether to reduce precision to improve performance.
         /// </summary>
         /// <returns>True if precision is limited to vertex position, false otherwise</returns>
@@ -369,6 +407,33 @@ namespace Ryujinx.Graphics.Shader
         bool QueryHostSupportsGeometryShaderPassthrough()
         {
             return true;
+        }
+
+        /// <summary>
+        /// Ounce2NX: queries whether the host's GLSL compiler makes a pass-through geometry shader of a geometry shader whose
+        /// source has the line "#pragma o2n_gs_passthrough" (uam with its Ounce2NX patch: the header's pass-through bit and
+        /// the attribute skip mask, as the guest's own header). The shader then writes only its per-primitive outputs (the
+        /// viewport mask, the layer) and emits no vertices: the GPU forwards each primitive with its vertices' attributes.
+        /// Without it a pass-through shader is emulated (each vertex copied and emitted, unless the host supports
+        /// NV_geometry_shader_passthrough).
+        /// </summary>
+        /// <returns>True if the host compiles pass-through geometry shaders marked with the pragma</returns>
+        bool QueryHostGeometryShaderPassthroughPragma()
+        {
+            return false;
+        }
+
+        /// <summary>
+        /// Ounce2NX: queries whether three 16-bit global memory stores to one storage buffer, at c, c + 2 and c + 4 bytes from one
+        /// offset in one block, are written by one helper: one plain store of the word the three fill whole and one atomic and and
+        /// atomic or for the half word left (which word is whole depends on bit 1 of the offset). On its own each 16-bit store is
+        /// an atomic and and an atomic or of its word (GlobalToStorage.StoreSubWord): six atomics for the three, two merged. A
+        /// triangle culling geometry shader writes the three 16-bit indices of each triangle it keeps so.
+        /// </summary>
+        /// <returns>True to merge such stores</returns>
+        bool QueryHostMergeU16Triples()
+        {
+            return false;
         }
 
         /// <summary>

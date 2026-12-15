@@ -51,6 +51,9 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Read at configure time: a change of version.h configures the build again,
+# so an old build folder does not keep the old version.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${O2N_ROOT}/include/o2n/version.h")
 file(STRINGS "${O2N_ROOT}/include/o2n/version.h" O2N_VERSION_LINE REGEX "O2N_VERSION")
 string(REGEX MATCH "\"([^\"]+)\"" _ "${O2N_VERSION_LINE}")
 set(O2N_VERSION "${CMAKE_MATCH_1}")

@@ -12,8 +12,8 @@
  * block is taller than twice the level, when it computes where each level
  * starts and for views of level 1 and up; for level 0 it gives the GPU the
  * image's own block height. Which one the GPU then uses for a level 0 of
- * fewer rows is unverified: the runtime takes no height for granted and
- * matches a GPU copy first (nvn.c bl_check), and the log says which matched.
+ * fewer rows is not known, so the runtime takes no height for granted and
+ * matches a GPU copy first (nvn.c bl_check).
  *
  * Portable: it builds on the PC as is.
  */

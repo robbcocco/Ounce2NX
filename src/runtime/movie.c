@@ -6,6 +6,7 @@
 
 #include "movie_priv.h"
 #include "o2n/arena.h"
+#include "o2n/commit.h"
 #include "o2n/gfx.h"
 #include "o2n/log.h"
 #include "o2n/util.h"
@@ -22,9 +23,9 @@
  * knows, so every deferred event is raised by the notifier, a thread made
  * with nn::os::CreateThread at the first decoder. Events wait in one queue
  * (O2nMvDefer) with their due time: "input available" about 2 ms after Start
- * (the SDK raises it from its codec thread; raised inside Start, a client
- * whose wait holders were not linked yet crashed in nxnative), and each
- * result of the worker at once. Stop and the destructor drop a decoder's
+ * (the SDK raises it from its codec thread; raised inside Start, it can
+ * reach a client whose wait holders are not linked yet), and each result of
+ * the worker at once. Stop and the destructor drop a decoder's
  * events and wait until the notifier is not signalling for it, so none is
  * raised after Stop.
  */
@@ -58,16 +59,30 @@ uint64_t o2n_movie_now(void)
     return armTicksToNs(armGetSystemTick());
 }
 
+/* Every block of [p, p + n) readable (the aliased heap splits chunks into
+   blocks of their own). */
 static bool readable(const void *p, size_t n)
 {
-    MemoryInfo mi;
-    u32 pi;
-    uint64_t a = (uint64_t)(uintptr_t)p;
-    if (!p || R_FAILED(svcQueryMemory(&mi, &pi, a)) || !(mi.perm & Perm_R) ||
-        mi.type == MemType_Unmapped) {
+    uint64_t a = (uint64_t)(uintptr_t)p, end = a + n;
+    if (!p) {
         return false;
     }
-    return a + n <= mi.addr + mi.size;
+    /* Inside the lazy heap a read is always safe: the exception entry maps
+       the chunk, or brings it back (compressed, or on probation), as for
+       the game's own reads. */
+    if (n && o2n_commit_inside(&g_o2n_commit, a) && o2n_commit_inside(&g_o2n_commit, end - 1)) {
+        return true;
+    }
+    do {
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || !(mi.perm & Perm_R) ||
+            mi.type == MemType_Unmapped || mi.addr + mi.size <= a) {
+            return false;
+        }
+        a = mi.addr + mi.size;
+    } while (a < end);
+    return true;
 }
 
 static uint32_t dec_index(const O2nMovieDec *d)

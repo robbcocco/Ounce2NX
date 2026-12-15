@@ -22,6 +22,13 @@ static O2nPatch g_probe[O2N_PROBE_SLOTS];
 static O2nPeekCond g_cond[O2N_PROBE_SLOTS];
 static int8_t g_cond_of[O2N_PROBE_SLOTS];
 static uint32_t g_nprobes, g_probe_hits[O2N_PROBE_SLOTS], g_probe_shown[O2N_PROBE_SLOTS];
+/* probe_values: the value each probe logs (has_val[i]: one) and the
+   values it has seen, under a lock per probe (probes run on any thread). */
+static O2nPeek g_val[O2N_PROBE_SLOTS];
+static bool g_has_val[O2N_PROBE_SLOTS];
+static uint64_t g_seen[O2N_PROBE_SLOTS][O2N_PROBE_VALUES];
+static uint32_t g_nseen[O2N_PROBE_SLOTS];
+static bool g_seen_lock[O2N_PROBE_SLOTS];
 /* The present gate's veneer (O2N_PROBE_SLOTS: none) and its register. */
 static uint32_t g_gate_slot = O2N_PROBE_SLOTS, g_gate_reg;
 static uint32_t g_load_slot = O2N_PROBE_SLOTS, g_load_reg;
@@ -185,6 +192,68 @@ void o2n_probe_set(const O2nPatch *p, uint32_t n, const O2nPeekCond *c, uint32_t
     __atomic_store_n(&g_nprobes, n, __ATOMIC_RELEASE);
 }
 
+void o2n_probe_set_values(const O2nPeek *v, uint32_t nv)
+{
+    uint32_t n = __atomic_load_n(&g_nprobes, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t k = 0; k < nv && k < O2N_PROBE_MAX; k++) {
+            if (o2n_strcmp(v[k].module, g_probe[i].module) == 0 && v[k].offset == g_probe[i].offset) {
+                o2n_memcpy(&g_val[i], &v[k], sizeof(v[k]));
+                __atomic_store_n(&g_has_val[i], true, __ATOMIC_RELEASE);
+            }
+        }
+    }
+}
+
+/* A probe_values hit: logs the value when this probe has not seen it. */
+static void probe_value(uint32_t index, const uint64_t *regs, uint32_t hit)
+{
+    const O2nPeek *v = &g_val[index];
+    uint64_t val = 0;
+    uint32_t failed = 0;
+    bool ok = o2n_peek_eval(v, regs[v->reg], read_word, NULL, &val, &failed);
+    if (!ok) {
+        val = ~0ull; /* one entry for every failed load */
+    }
+    while (__atomic_test_and_set(&g_seen_lock[index], __ATOMIC_ACQUIRE)) {
+    }
+    uint32_t n = g_nseen[index];
+    bool fresh = true;
+    for (uint32_t i = 0; i < n && i < O2N_PROBE_VALUES && fresh; i++) {
+        fresh = g_seen[index][i] != val;
+    }
+    if (fresh) {
+        if (n < O2N_PROBE_VALUES) {
+            g_seen[index][n] = val;
+        }
+        g_nseen[index] = n + 1;
+    }
+    __atomic_clear(&g_seen_lock[index], __ATOMIC_RELEASE);
+    if (!fresh || n > O2N_PROBE_VALUES) {
+        return;
+    }
+    const O2nPatch *p = &g_probe[index];
+    char at[48];
+    o2n_snprintf(at, sizeof(at), "%s+0x%x", p->module, p->offset);
+    if (n == O2N_PROBE_VALUES) {
+        O2N_INFO("probe %s (%s): more than %u values; later new ones are not logged", at,
+                 p->note[0] ? p->note : "no note", O2N_PROBE_VALUES);
+        return;
+    }
+    char d[48], lr[48];
+    if (ok) {
+        o2n_gate_describe(val, d, sizeof(d));
+    } else {
+        o2n_snprintf(d, sizeof(d), "unreadable (load %u)", failed + 1);
+    }
+    o2n_gate_describe(regs[30], lr, sizeof(lr));
+    uint64_t t;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
+    O2N_INFO("probe %s (%s): value %u: %s = %s, hit %u, uptime %lu ms, lr %s", at,
+             p->note[0] ? p->note : "no note", n + 1, v->text, d, hit,
+             (unsigned long)(t / 19200u), lr);
+}
+
 void o2n_probe_set_gate(uint32_t slot, uint32_t reg)
 {
     g_gate_reg = reg <= 15 ? reg : 0;
@@ -256,6 +325,11 @@ void o2n_probe_frame(uint32_t index, uint64_t *regs)
         if (!o2n_peek_cond_eval(c, regs[c->at.reg], read_word, NULL, &yes) || !yes) {
             return;
         }
+    }
+    if (__atomic_load_n(&g_has_val[index], __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&g_probe_shown[index], 1, __ATOMIC_RELAXED);
+        probe_value(index, regs, hit);
+        return;
     }
     uint32_t shown = __atomic_add_fetch(&g_probe_shown[index], 1, __ATOMIC_RELAXED);
     if (shown > O2N_PROBE_SHOWN) {

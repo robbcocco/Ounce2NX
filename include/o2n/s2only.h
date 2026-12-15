@@ -23,12 +23,15 @@ uint32_t o2n_s2_stpl_open_matchmake(void *session, const void *config);
 void o2n_s2_stpl_close_session(void);
 uint32_t o2n_s2_stpl_pad_styles(const void *id);
 int o2n_s2_stpl_pad_states(void *out, int n, const void *id);
+uint32_t o2n_s2_stpl_guest_hold(void);
 
 void o2n_s2_jcms_initialize(void *work, size_t size);
 void o2n_s2_jcms_finalize(void);
 uint32_t o2n_s2_jcms_handle(const uint32_t *id, const uint32_t *type);
 void o2n_s2_jcms_start(const uint32_t *handle);
 void o2n_s2_jcms_state(void *out, const uint32_t *handle);
+int o2n_s2_jcms_states(void *out, int n, const uint32_t *handle);
+void o2n_s2_jcms_stop(const uint32_t *handle);
 void o2n_s2_nmouse_initialize(void *work, size_t size, int w, int h);
 void o2n_s2_nmouse_finalize(void);
 void o2n_s2_nmouse_sources(uint32_t types);

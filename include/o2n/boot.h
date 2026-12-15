@@ -54,3 +54,12 @@ void o2n_logfile_set_mirror(void (*print)(const char *line, size_t len));
 /* One-line summary of the last run, kept next to the log. */
 void o2n_summary_write(const char *text);
 bool o2n_summary_read(char *out, size_t outsz);
+
+/* The launcher main thread's (supervisor's) step now, and a memory reclaim
+   pass's step (it runs on the supervisor or the graphics service thread),
+   constant strings: the run watchdog's heartbeat file names them (boot.c). */
+extern const char *volatile g_o2n_step;
+extern const char *volatile g_o2n_reclaim_step;
+/* 1 while a background reclaim pass has the supervisor below the game's
+   threads, 2 once the run watchdog gave it its priority back (reclaim.c). */
+extern volatile uint32_t g_o2n_reclaim_low;

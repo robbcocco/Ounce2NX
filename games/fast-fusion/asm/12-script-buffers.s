@@ -9,9 +9,8 @@
 // (width | height << 32), which the maker copies into the buffer
 // (main+0xf5b40, main+0xf6db0). The scripts set 1920x1080, the Switch 2's
 // screen, on the framebuffers they give their cameras (the main menu's and
-// the race's: their DLSS output and their depth), on top of the default
-// 10-render-size.ini already changes (1920x1080 colour and
-// depth buffers still made). Here a size of exactly 1920x1080 or
+// the race's: their DLSS output and their depth), over the default that
+// 10-render-size.ini already changes. Here a size of exactly 1920x1080 or
 // 3840x2160 becomes the picture's size, in the info itself, before the
 // maker reads it; every other size (shadow maps, lookup tables, smaller
 // effect targets) stays. The game's own code keeps its fixed sizes
@@ -24,8 +23,9 @@
 //
 // The two calls branch here with bl, and a direct call comes with blr, so
 // x30 is the caller's return address, and the code ends in a plain branch
-// to the maker. x0 is the info and stays. The picture's size comes from the two scene_size words in
-// front of the code (w9, w10); w9..w13 are free at a call.
+// to the maker. x0 is the info and stays. The picture's size comes from
+// the two scene_size words in front of the code (w9, w10); w9..w13 are
+// free at a call.
 
 //! base = 0x160
 //! patch = main+0x19f9f8 0x97fda1ae bl:{colour} script colour buffer: 1920x1080 becomes the picture

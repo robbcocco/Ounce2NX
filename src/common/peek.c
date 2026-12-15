@@ -137,6 +137,23 @@ bool o2n_peek_parse(const char *value, O2nPeek *out)
     return true;
 }
 
+bool o2n_peek_parse_value(const char *value, O2nPeek *out)
+{
+    const char *expr = NULL;
+    const char *s = parse_head(value, out, &expr);
+    if (!s || *skip_space(s)) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    size_t len = (size_t)(s - expr);
+    if (len >= sizeof(out->text)) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    o2n_snprintf(out->text, sizeof(out->text), "%.*s", (int)len, expr);
+    return true;
+}
+
 bool o2n_peek_parse_cond(const char *value, O2nPeekCond *out)
 {
     memset(out, 0, sizeof(*out));

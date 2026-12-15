@@ -447,14 +447,27 @@ static bool call_one(O2nNvnCmd *c, uint64_t handle)
     return false;
 }
 
+void o2n_nvn_cmd_split(O2nNvnCmd *c)
+{
+    if (c->recording) {
+        flush_pending(c);
+        close_piece(c, false);
+    }
+}
+
 typedef struct {
     O2nNvnCmd *c;
     bool ok;
+    uint32_t head, prev;
 } CopyCtx;
 
 static void copy_rec(void *ctx, uint32_t op, const void *payload, uint32_t size)
 {
     CopyCtx *k = ctx;
+    if (op == k->head && k->prev != op) {
+        o2n_nvn_cmd_split(k->c);
+    }
+    k->prev = op;
     void *p = o2n_nvn_cmd_put(k->c, op, size);
     if (!p) {
         k->ok = false;
@@ -468,11 +481,11 @@ bool o2n_nvn_cmd_call(O2nNvnCmd *c, uint64_t handle)
     return call_counted(call_one(c, handle), handle);
 }
 
-bool o2n_nvn_cmd_copy(O2nNvnCmd *c, uint64_t handle)
+bool o2n_nvn_cmd_copy(O2nNvnCmd *c, uint64_t handle, uint32_t head_op)
 {
     bool ok = false;
     if (c->recording && handle && !(handle & 7)) {
-        CopyCtx k = {c, true};
+        CopyCtx k = {c, true, head_op, ~head_op};
         O2nNvnWalk w;
         o2n_nvn_cmd_walk(handle, copy_rec, &k, &w);
         ok = k.ok && !w.bad;
@@ -493,4 +506,48 @@ size_t o2n_nvn_cmd_control_free(const O2nNvnCmd *c)
 void o2n_nvn_cmd_walk(uint64_t handle, O2nNvnRecFn fn, void *ctx, O2nNvnWalk *out)
 {
     o2n_nvn_cmd_walk_inline(handle, fn, ctx, out);
+}
+
+int32_t o2n_nvn_cmd_pieces(uint64_t handle, uint32_t max)
+{
+    const uint64_t *e = (const uint64_t *)(uintptr_t)handle;
+    int32_t n = 0;
+    if (!handle) {
+        return 0;
+    }
+    for (uint32_t steps = 0; e && !((uintptr_t)e & 7) && steps < max; steps++) {
+        uint64_t v = *e;
+        if (!v) {
+            return n;
+        }
+        if (v >> 62 == O2N_NVN_CTL_LINK) {
+            e = (const uint64_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
+            continue;
+        }
+        if (v >> 62 != O2N_NVN_CTL_PIECE) {
+            return -1;
+        }
+        n++;
+        e++;
+    }
+    return -2;
+}
+
+void o2n_nvn_cmd_flatten(uint64_t handle, uint64_t *out, int32_t n)
+{
+    const uint64_t *e = (const uint64_t *)(uintptr_t)handle;
+    for (int32_t k = 0; k < n && e && !((uintptr_t)e & 7);) {
+        uint64_t v = *e;
+        if (v >> 62 == O2N_NVN_CTL_LINK) {
+            e = (const uint64_t *)(uintptr_t)((v & O2N_NVN_CTL_ADDR_MASK) << 3);
+            continue;
+        }
+        if (v >> 62 != O2N_NVN_CTL_PIECE) {
+            break;
+        }
+        *out++ = v;
+        e++;
+        k++;
+    }
+    *out = 0;
 }

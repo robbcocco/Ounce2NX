@@ -28,8 +28,11 @@ To run a build from source instead: `make gui`, then
   your keyset here. Without a choice, the app looks for
   `~/.switch/prod.keys`. **Where files go** sets the output folder (titles and
   packs) and the work folder (where shader packs are built).
-- **Games**: the game profiles. **New game…** adds a game without a profile
-  from a dump folder or a `.nup` file. A game's page shows its steps:
+- **Games**: the games with a profile (every game needs patches made for
+  it, so the app adds none), each with the version its profile is made for
+  ("Version 1.1.1 (update 327680)"), under two headings: **Overclocking not
+  required** and **Overclocking required**. Experimental profiles are
+  listed only when **Settings** shows them. A game's page shows its steps:
   1. **Game dump**: your dump folder, holding `base/` and/or
      `updates/<version>/`, each with `exefs` and `romfs`. A dump of another
      update than the profile's is refused. **Extract a NUP…** writes a dump
@@ -41,6 +44,8 @@ To run a build from source instead: `make gui`, then
      game, install the title, let it run for a minute (without a shader pack
      the screen stays black), then **Fetch the modules**.
   4. **Shader pack**: extracts, translates and compiles the game's shaders.
+     While it translates and compiles, the progress line says about how long
+     is left.
      **Stop** and **Continue** pick up where it stopped. After an app update
      whose shader compiler changes some of the pack's shaders, the step
      opens again: the new build compiles only those. A pack you picked
@@ -49,8 +54,13 @@ To run a build from source instead: `make gui`, then
      **Copy what changed** sends only that.
 
   **Handheld clocks** (before the title) picks the clocks the game asks for
-  in handheld mode. **Movie pack** (after the shader pack) re-encodes movies
-  larger or faster than the size and frame rate you choose (needs ffmpeg).
+  in handheld mode. **Movie pack** (after the shader pack) re-encodes the
+  movies larger than 1280x720 or faster than 30 fps (needs ffmpeg): to
+  1280x720 at most, at 30 fps. The step checks that the pack holds every
+  movie that needs it and says how many it lacks.
+
+  The shader pack and the movie pack are needed for the game to run right:
+  while one is missing, the game's page and the list say so in amber.
 
   **Remove…** at the top of a game's page deletes parts of the game on the
   SD card, or all of them (**Uninstall game**), and what the app made for it
@@ -62,7 +72,7 @@ To run a build from source instead: `make gui`, then
   app. To copy the files yourself: [usage.md](usage.md#copying-by-hand).
 - **Activity**: what the tools printed. IP addresses, console serials and
   title IDs are hidden, so it can be shared.
-- **Settings**: how shader packs are built.
+- **Settings**: how shader packs are built, and which games are listed.
   - **Threads**: how many compiles run at once. Default: every CPU thread
     but two.
   - **Memory**: how many GiB the compiles may use. Default: the free memory
@@ -77,6 +87,8 @@ To run a build from source instead: `make gui`, then
     - **Fix pack**: only the changed shaders go into a small extra file,
       `shaders.fix.pack`, and only that file is copied. Copies faster, uses
       more space on the card.
+  - **Experimental**: **Shown** (default) or **Hidden**: games whose
+    profile is still being made.
 
 After copying, install `sdmc:/switch/ounce2nx/install/<Name>.nsp` with an
 NSP installer. A title with a new icon or name may keep the old one on the

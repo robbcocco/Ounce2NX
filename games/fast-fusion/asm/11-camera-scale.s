@@ -7,11 +7,12 @@
 // down; the scene size is rounded at main+0x6ed54) and then stretches the
 // scene to the framebuffer (camera+0xa0: colour at +0x0, its size at
 // +0x88; depth at +0x8, its size at +0x8; none: the game's FrameBuffer,
-// the picture). The scale also sets the DLSS effect's factor: camera +0x94 -> pass +0xd0 -> pass +0x13c
-// -> the effect's renderer +0x2bc, and the effect builds its network from
-// the scene's size to the scene's size times that factor (method 2 when
-// both are the same, 1 at exactly 3, else 0). The runtime stands in for
-// DLSS with a filtered copy or its own upscalers (scene_upscale).
+// the picture). The scale also sets the DLSS effect's factor: camera
+// +0x94 -> pass +0xd0 -> pass +0x13c -> the effect's renderer +0x2bc, and
+// the effect builds its network from the scene's size to the scene's size
+// times that factor (method 2 when both are the same, 1 at exactly 3, else
+// 0). The runtime stands in for DLSS with a filtered copy or its own
+// upscalers (scene_upscale).
 //
 // The game draws its race at 640x360 with a factor of 3 and its menus at
 // 1:1. Here a camera with a DLSS effect that is on (an effect on one of
@@ -23,11 +24,11 @@
 // stays above 1 (1 plus one ulp where the framebuffer is not larger), so
 // the next frame still finds it. The menus' 3D views also have a DLSS
 // effect, but the game draws them 1:1 and composites them over the menu:
-// they keep the game's 1:1 (drawn smaller and scaled up,
-// the composite covered the menu), at their framebuffer's size, which
-// 12-script-buffers.ini makes the picture's. Any other camera (text, layers)
-// draws at the picture, so it stays sharp: its framebuffer's size, or at
-// most the picture when its framebuffer is larger.
+// they keep the game's 1:1 (drawn smaller and scaled up, the composite
+// covers the menu), at their framebuffer's size, which
+// 12-script-buffers.ini makes the picture's. Any other camera (text,
+// layers) draws at the picture, so it stays sharp: its framebuffer's size,
+// or at most the picture when its framebuffer is larger.
 //
 // Only a framebuffer of the size's shape takes a scale (across and down the
 // same, so the DLSS factor, which is the scale across, fits both ways);

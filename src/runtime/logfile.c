@@ -91,8 +91,14 @@ bool o2n_logfile_open(const char *path)
     return g_file != NULL;
 }
 
+/* The supervisor's, or the boot and run watchdogs' when the supervisor is
+   stuck: one at a time (a pump already running is not waited for). */
 static void pump(bool force_sync)
 {
+    static int busy;
+    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+        return;
+    }
     uint64_t dropped = o2n_log_dropped();
     if (dropped != g_dropped_seen) {
         char line[96];
@@ -102,23 +108,23 @@ static void pump(bool force_sync)
         g_dropped_seen = dropped;
     }
     size_t lines = o2n_log_drain(sink, NULL);
-    if (!g_file || !g_dirty) {
-        return;
-    }
     /* Every pump hands its lines to the file system (a process closed from
        HOME keeps them); only the fsync waits for LOG_SYNC_EVERY_NS. */
-    if (lines) {
-        fflush(g_file);
+    if (g_file && g_dirty) {
+        if (lines) {
+            fflush(g_file);
+        }
+        u64 now = armGetSystemTick();
+        if (force_sync || g_saw_err || !g_last_sync ||
+            armTicksToNs(now - g_last_sync) >= LOG_SYNC_EVERY_NS) {
+            fflush(g_file);
+            fsync(fileno(g_file));
+            g_dirty = false;
+            g_saw_err = false;
+            g_last_sync = now;
+        }
     }
-    u64 now = armGetSystemTick();
-    if (force_sync || g_saw_err || !g_last_sync ||
-        armTicksToNs(now - g_last_sync) >= LOG_SYNC_EVERY_NS) {
-        fflush(g_file);
-        fsync(fileno(g_file));
-        g_dirty = false;
-        g_saw_err = false;
-        g_last_sync = now;
-    }
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
 }
 
 void o2n_logfile_pump(void)

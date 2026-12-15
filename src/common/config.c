@@ -17,6 +17,8 @@ static const char *const k_trace[] = {"off", "first", "all"};
 static const char *const k_stop[] = {"selftest", "map", "run"};
 static const char *const k_level[] = {"error", "info", "debug", "trace"};
 static const char *const k_onoff[] = {"off", "on"};
+/* fourth_core, in both files: 0 off, 1 on, 2 service. */
+static const char *const k_fourth_core[] = {"off", "on", "service"};
 
 const char *o2n_trace_name(O2nTraceMode m)
 {
@@ -36,9 +38,9 @@ const char *o2n_level_name(int level)
 void o2n_config_defaults(O2nConfig *cfg)
 {
     memset(cfg, 0, sizeof(*cfg));
-    /* Set up for playing (user decision 2026-11-22): no logs or traces,
-       no overlay, 30 fps with dynamic resolution down to 640x360. The
-       upscaler comes from the game's profile (o2n_config_game_defaults). */
+    /* Set up for playing: no logs or traces, no overlay, 30 fps with
+       dynamic resolution down to 640x360. The upscaler comes from the
+       game's profile (o2n_config_game_defaults). */
     cfg->version = O2N_CONFIG_VERSION;
     cfg->log_level = O2N_LOG_OFF;
     cfg->docked_output = 720;
@@ -128,12 +130,24 @@ void o2n_config_game_defaults(O2nConfig *cfg, const O2nGameInfo *gi)
         cfg->texture_size_set = true;
         cfg->texture_size = gi->texture_size;
     }
+    if (!cfg->ram_compression_set) {
+        cfg->ram_compression_set = true;
+        cfg->ram_compression = gi->ram_compression;
+    }
+    if (!cfg->fourth_core_set) {
+        cfg->fourth_core_set = true;
+        cfg->fourth_core = gi->fourth_core;
+    }
     if (!cfg->render_set) {
         cfg->render_set = true;
         if (gi->render_w) {
             cfg->render_w = gi->render_w;
             cfg->render_h = gi->render_h;
         }
+    }
+    if (!cfg->dynamic_set) {
+        cfg->dynamic_set = true;
+        cfg->dynamic = !gi->dynamic_off;
     }
     if (!cfg->floor_set) {
         cfg->floor_set = true;
@@ -455,6 +469,10 @@ static bool parse_scene_site(const char *val, O2nSceneSite *out)
         out->half = value[7] == 'i';
         found = true;
     }
+    if (!found && n == 8 && strncmp(value, "interval", 8) == 0) {
+        out->mode = O2N_SCENE_INTERVAL;
+        found = true;
+    }
     if (!found && n == 7 && (strcmp(value, "live.lo") == 0 || strcmp(value, "live.hi") == 0)) {
         out->mode = O2N_SCENE_LIVE;
         out->half = value[6] == 'i';
@@ -564,9 +582,16 @@ bool o2n_config_load(O2nConfig *cfg, const char *path)
             cfg->floor_set = true;
         } else if (strcmp(key, "dynamic") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
             cfg->dynamic = i == 1;
+            cfg->dynamic_set = true;
         } else if (strcmp(key, "texture_size") == 0 && parse_texture_size(val, &u32)) {
             cfg->texture_size = u32;
             cfg->texture_size_set = true;
+        } else if (strcmp(key, "ram_compression") == 0 && (i = lookup(val, k_onoff, 2)) >= 0) {
+            cfg->ram_compression = i == 1;
+            cfg->ram_compression_set = true;
+        } else if (strcmp(key, "fourth_core") == 0 && (i = lookup(val, k_fourth_core, 3)) >= 0) {
+            cfg->fourth_core = (uint32_t)i;
+            cfg->fourth_core_set = true;
         } else if (strcmp(key, "upscaling") == 0) {
             /* none, or the value part of an upscale group member's name. */
             size_t n = strlen(val);
@@ -655,6 +680,8 @@ bool o2n_config_save(const O2nConfig *cfg, const char *path)
     } else {
         fprintf(f, "texture_size = full\n");
     }
+    fprintf(f, "ram_compression = %s\n", k_onoff[cfg->ram_compression ? 1 : 0]);
+    fprintf(f, "fourth_core = %s\n", k_fourth_core[cfg->fourth_core < 3 ? cfg->fourth_core : 0]);
     if (cfg->docked_output == 1080) {
         /* Not in the settings app: written only when set by hand. */
         fprintf(f, "docked_output = 1080\n");
@@ -898,6 +925,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->memory = O2N_MEMORY_LAZY;
     gi->lazy_heap_mib = O2N_LAZY_HEAP_MIB_DEFAULT;
     gi->lazy_chunk_kib = O2N_LAZY_CHUNK_KIB_DEFAULT;
+    gi->lazy_alias = true;
+    gi->zram_pools = true;
+    gi->map_headroom_mib = 128;
+    gi->shader_prefetch_mib = 0;
+    gi->reclaim_urgent_below_mib = 0;
+    gi->memory_wait_wake = false;
     gi->gs_fold = O2N_GS_FOLD_ON;
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -1042,6 +1075,62 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
+        } else if (strcmp(key, "lazy_alias") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->lazy_alias = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "zram_pools") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->zram_pools = on == 1;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "ram_compression") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            gi->ram_compression = on == 1;
+            if (on < 0 && !gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "memory_wait_wake") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            gi->memory_wait_wake = on == 1;
+            if (on < 0 && !gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "reclaim_urgent_below_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 1024) {
+                gi->reclaim_urgent_below_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "shader_prefetch_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 64) {
+                gi->shader_prefetch_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "zram_hot_backoff") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            gi->zram_hot_backoff = on == 1;
+            if (on < 0 && !gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_map_quick") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            gi->map_quick = on == 1;
+            if (on < 0 && !gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_map_headroom_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 1024) {
+                gi->map_headroom_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
         } else if (strcmp(key, "romfs_hide") == 0) {
             if (gi->romfs_hide_count < O2N_ROMFS_HIDE_MAX && romfs_hide_valid(val)) {
                 o2n_strlcpy(gi->romfs_hide[gi->romfs_hide_count++], val, O2N_ROMFS_HIDE_LEN);
@@ -1100,6 +1189,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->probe_if_count++;
             } else if (!gi->probe_if_bad_line) {
                 gi->probe_if_bad_line = lineno;
+            }
+        } else if (strcmp(key, "probe_values") == 0) {
+            if (gi->probe_values_count < O2N_PROBE_MAX &&
+                o2n_peek_parse_value(val, &gi->probe_values[gi->probe_values_count])) {
+                gi->probe_values_count++;
+            } else if (!gi->probe_values_bad_line) {
+                gi->probe_values_bad_line = lineno;
             }
         } else if (strcmp(key, "stall_samples") == 0) {
             char *end;
@@ -1214,6 +1310,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->sync_ahead_bad_line) {
                 gi->sync_ahead_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_frame_ahead") == 0) {
+            static const char *const k_fa[] = {"off", "on", "alternate"};
+            int i2 = lookup(val, k_fa, 3);
+            if (i2 >= 0) {
+                gi->frame_ahead = (uint32_t)i2;
+            } else if (!gi->frame_ahead_bad_line) {
+                gi->frame_ahead_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_render_condition") == 0) {
             static const char *const k_rc[] = {"on", "off", "alternate"};
             int i2 = lookup(val, k_rc, 3);
@@ -1238,6 +1342,14 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->cached_pools_bad_line) {
                 gi->cached_pools_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_uncached_pools") == 0) {
+            static const char *const k_up[] = {"uncached", "cached"};
+            int i2 = lookup(val, k_up, 2);
+            if (i2 >= 0) {
+                gi->uncached_pools = (uint32_t)i2;
+            } else if (!gi->uncached_pools_bad_line) {
+                gi->uncached_pools_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_ordered_dither") == 0) {
             static const char *const k_di[] = {"keep", "flat"};
             int i2 = lookup(val, k_di, 2);
@@ -1259,6 +1371,121 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 !gi->bisect_bad_line) {
                 gi->bisect_bad_line = lineno;
             }
+        } else if (strcmp(key, "gpu_marks") == 0) {
+            static const char *const k_mk[] = {"off", "on"};
+            int i2 = lookup(val, k_mk, 2);
+            if (i2 >= 0) {
+                gi->marks = (uint32_t)i2;
+            } else if (!gi->marks_bad_line) {
+                gi->marks_bad_line = lineno;
+            }
+        } else if (strcmp(key, "fourth_core") == 0) {
+            int i2 = lookup(val, k_fourth_core, 3);
+            if (i2 >= 0) {
+                gi->fourth_core = (uint32_t)i2;
+            } else if (!gi->fourth_core_bad_line) {
+                gi->fourth_core_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_passthrough_test") == 0) {
+            static const char *const k_pt[] = {"off", "on"};
+            int i2 = lookup(val, k_pt, 2);
+            if (i2 >= 0) {
+                gi->passthrough_test = (uint32_t)i2;
+            } else if (!gi->passthrough_test_bad_line) {
+                gi->passthrough_test_bad_line = lineno;
+            }
+        } else if (strcmp(key, "zalias_probe") == 0) {
+            static const char *const k_zp[] = {"off", "on"};
+            int i2 = lookup(val, k_zp, 2);
+            if (i2 >= 0) {
+                gi->zalias_probe = (uint32_t)i2;
+            } else if (!gi->zalias_probe_bad_line) {
+                gi->zalias_probe_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_present_wait") == 0) {
+            static const char *const k_pw[] = {"service", "game"};
+            int i2 = lookup(val, k_pw, 2);
+            if (i2 >= 0) {
+                gi->present_wait = (uint32_t)i2;
+            } else if (!gi->present_wait_bad_line) {
+                gi->present_wait_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_readback") == 0) {
+            static const char *const k_rb[] = {"off", "on"};
+            int i2 = lookup(val, k_rb, 2);
+            if (i2 >= 0) {
+                gi->readback = (uint32_t)i2;
+            } else if (!gi->readback_bad_line) {
+                gi->readback_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_serialize") == 0) {
+            static const char *const k_ser[] = {"off", "lists", "calls", "queues", "kick", "own"};
+            int i2 = lookup(val, k_ser, 6);
+            if (i2 >= 0) {
+                gi->serialize = (uint32_t)i2;
+            } else if (!gi->serialize_bad_line) {
+                gi->serialize_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_zcull") == 0) {
+            static const char *const k_zc[] = {"all", "main", "off"};
+            int i2 = lookup(val, k_zc, 3);
+            if (i2 >= 0) {
+                gi->zcull = (uint32_t)i2;
+            } else if (!gi->zcull_bad_line) {
+                gi->zcull_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_target_barrier") == 0) {
+            static const char *const k_tb[] = {"on", "off", "alternate"};
+            int i2 = lookup(val, k_tb, 3);
+            if (i2 >= 0) {
+                gi->target_barrier = (uint32_t)i2;
+            } else if (!gi->target_barrier_bad_line) {
+                gi->target_barrier_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_l2_wait") == 0) {
+            static const char *const k_l2w[] = {"off", "barriers", "lists"};
+            int i2 = lookup(val, k_l2w, 3);
+            if (i2 >= 0) {
+                gi->l2_wait = i2 == 2 ? 3u : (uint32_t)i2;
+            } else if (!gi->l2_wait_bad_line) {
+                gi->l2_wait_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_list_split") == 0) {
+            static const char *const k_ls[] = {"on", "off"};
+            int i2 = lookup(val, k_ls, 2);
+            if (i2 >= 0) {
+                gi->list_split_off = (uint32_t)i2;
+            } else if (!gi->list_split_bad_line) {
+                gi->list_split_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_dry_fence") == 0) {
+            static const char *const k_df[] = {"on", "off"};
+            int i2 = lookup(val, k_df, 2);
+            if (i2 >= 0) {
+                gi->dry_fence_off = (uint32_t)i2;
+            } else if (!gi->dry_fence_bad_line) {
+                gi->dry_fence_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_replay_rare") == 0) {
+            static const char *const k_rr[] = {"on", "off"};
+            int i2 = lookup(val, k_rr, 2);
+            if (i2 >= 0) {
+                gi->replay_rare_off = (uint32_t)i2;
+            } else if (!gi->replay_rare_bad_line) {
+                gi->replay_rare_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_kick_split") == 0) {
+            static const char *const k_ks[] = {"off", "on"};
+            int i2 = lookup(val, k_ks, 2);
+            if (i2 >= 0) {
+                gi->kick_split_on = (uint32_t)i2;
+            } else if (!gi->kick_split_bad_line) {
+                gi->kick_split_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_skip") == 0) {
+            if (!o2n_bisect_add_keys(val, gi->skip, &gi->skip_n, 64) && !gi->skip_bad_line) {
+                gi->skip_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_bisect_ms") == 0) {
             char *end = NULL;
             unsigned long v = strtoul(val, &end, 10);
@@ -1266,6 +1493,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->bisect_ms = (uint32_t)v;
             } else if (!gi->bisect_bad_line) {
                 gi->bisect_bad_line = lineno;
+            }
+        } else if (strcmp(key, "dynamic") == 0) {
+            int on = lookup(val, k_onoff, 2);
+            if (on >= 0) {
+                gi->dynamic_off = on == 0;
+            } else if (!gi->dynamic_bad_line) {
+                gi->dynamic_bad_line = lineno;
             }
         } else if (strcmp(key, "texture_size") == 0) {
             uint32_t ts = 0;
@@ -1353,6 +1587,13 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             /* scene_upscale = on, once. */
             if (strcmp(val, "on") == 0 && !gi->scene_upscale) {
                 gi->scene_upscale = true;
+            } else if (!gi->option_bad_line) {
+                gi->option_bad_line = lineno;
+            }
+        } else if (strcmp(key, "upscale_always") == 0) {
+            /* upscale_always = on, once. */
+            if (strcmp(val, "on") == 0 && !gi->upscale_always) {
+                gi->upscale_always = true;
             } else if (!gi->option_bad_line) {
                 gi->option_bad_line = lineno;
             }
@@ -1552,6 +1793,16 @@ bool o2n_scene_live(const O2nGameInfo *gi)
     return false;
 }
 
+bool o2n_scene_interval(const O2nGameInfo *gi)
+{
+    for (uint32_t i = 0; i < gi->scene_site_count; i++) {
+        if (gi->scene_site[i].mode == O2N_SCENE_INTERVAL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint64_t g_live_addr;
 
 void o2n_scene_set_live_addr(uint64_t addr)
@@ -1579,10 +1830,13 @@ bool o2n_scene_choice(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
     choice->rh = list[ri].h;
     /* An upscaler upscales the scene to the full picture; without one the
        picture is the render size, which the runtime stretches to the
-       screen. The game's buffers are made for the picture. */
+       screen. The game's buffers are made for the picture. A game that
+       always upscales (upscale_always) draws the whole picture at the
+       render size, its scene below that. */
     choice->upscaler = o2n_upscaling_member(gi, cfg) >= 0;
-    choice->pw = choice->upscaler ? list[0].w : choice->rw;
-    choice->ph = choice->upscaler ? list[0].h : choice->rh;
+    bool full = choice->upscaler && !gi->upscale_always;
+    choice->pw = full ? list[0].w : choice->rw;
+    choice->ph = full ? list[0].h : choice->rh;
     choice->cap = gi->scene_step_w ? (uint16_t)((choice->pw - choice->rw) / gi->scene_step_w) : 0;
     choice->steps = choice->cap;
     choice->fw = choice->rw;
@@ -1686,6 +1940,8 @@ int o2n_scene_patches(const O2nGameInfo *gi, const O2nConfig *cfg, O2nSceneChoic
             uint32_t v, steps = choice->steps, cap = choice->cap;
             if (st->mode == O2N_SCENE_FPS) {
                 v = choice->fps;
+            } else if (st->mode == O2N_SCENE_INTERVAL) {
+                v = choice->fps ? (60u + choice->fps - 1u) / choice->fps : 1u;
             } else {
                 /* Handheld and docked sites both take the picture. */
                 v = st->height ? choice->ph : choice->pw;

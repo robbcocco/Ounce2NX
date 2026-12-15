@@ -524,7 +524,7 @@ uint32_t o2n_ro_map(O2nRo *ro, const O2nRoOps *ops, uint64_t nro_addr, uint64_t 
     if (ops->save) {
         ops->save(ops->ctx, img, nro_size, nro.hdr.module_id, name);
     }
-    uint32_t nhooks = ro->hook_count < 64 ? ro->hook_count : 64;
+    uint32_t nhooks = ro->hook_count < O2N_HOOK_TABLE_MAX ? ro->hook_count : O2N_HOOK_TABLE_MAX;
     uint32_t nlog = count_named(ro->game_log, ro->game_log_count, name);
     uint32_t nprobe = count_named(ro->probe, ro->probe_count, name);
     uint64_t words = info->st.patch_words + o2n_hook_reserve_words(nhooks) +
@@ -569,7 +569,7 @@ uint32_t o2n_ro_map(O2nRo *ro, const O2nRoOps *ops, uint64_t nro_addr, uint64_t 
         rc = O2N_RO_RC_INVALID_NRO;
         goto out_patch;
     }
-    bool installed[64] = {false};
+    bool installed[O2N_HOOK_TABLE_MAX] = {false};
     info->hooks = nhooks ? o2n_hook_install(img, nro_size, &nro.hdr, base, &t, ro->hooks, nhooks,
                                             installed, rerr, sizeof(rerr))
                          : 0;

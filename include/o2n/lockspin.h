@@ -18,14 +18,15 @@
    o2n_lock_spin makes the kernel's first check again and again for up to
    limit clock ticks, before the kernel is entered. True: the word changed
    (the call is answered with success, as the kernel would; no kernel wait).
-   False: still held; the kernel waits as before. *spent gets the ticks
+   False: still held; the kernel waits as usual. *spent gets the ticks
    spent, *seen the word last read: 0 when the lock was freed, else a new
    owner (one the kernel handed it to, when a thread waits there).
    Portable: the host tests run it with a fake clock. */
 #define O2N_LOCK_WAIT_BIT 0x40000000u
 
-/* How long the gate checks a lock before the kernel's wait. Mario Tennis's
-   GPU memory allocator holds its lock for a few microseconds at a time. */
+/* How long the gate checks a lock before the kernel's wait. Locks such as a
+   game's GPU memory allocator's are often held for only a few
+   microseconds. */
 #define O2N_LOCK_SPIN_NS 20000u
 
 static inline bool o2n_lock_spin(const volatile uint32_t *word, uint32_t want, uint64_t limit,

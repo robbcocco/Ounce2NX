@@ -206,9 +206,8 @@ typedef struct {
     uint32_t handle; /* 0 = free */
     char name[O2N_IPC_NAME_MAX];
     /* Domain token, 0 if the session is not a domain. A clone of a domain
-       session (CloneCurrentObject) shares its domain and object IDs: on
-       hardware the game cloned fsp-srv four times and used the root object
-       on the last clone (run 12). */
+       session (CloneCurrentObject) shares its domain and object IDs, so a
+       game may use the root object on any of the clones. */
     uint32_t domain;
     /* SESS_AUD: the game's "aud:u" session (and its clones), SESS_RO: its
        "ldr:ro" session (and clones). The runtime answers their CMIF
@@ -612,8 +611,7 @@ static const Xlate k_xlate[] = {
     /* Switch 2 OpenApplicationProxy2 takes one more u32 (0) before the
        Switch 1 command 0's arguments (u64 reserved, pid, process handle):
        switchbrew, and the SDK's nn::am::InitializeApplicationInterfaces.
-       On hardware, Switch 1 command 0 accepted the longer argument block and
-       returned the proxy (run 7). */
+       Switch 1 command 0 accepts the longer argument block. */
     {O2N_IF_AM_SERVICE, 10, 0, "OpenApplicationProxy2"},
 };
 
@@ -630,10 +628,10 @@ typedef struct {
 static const Xarg k_xarg[] = {
     /* (Library applet IDs: applet_id_s1.) SetCpuBoostMode. The Switch 2
        SDK's nn::oe::SetCpuBoostMode(FastLoad) sends 2: its
-       nn::applet::SetCpuBoostMode accepts only 0 and 2. On
-       hardware, Switch 1 am rejected 2 with 128-506 and the SDK aborted on
-       it (run 10). Switch 1's FastLoad (boost the CPU) is 1, as libnx names
-       it (ApmCpuBoostMode_FastLoad); its 2 is a power-saving mode. */
+       nn::applet::SetCpuBoostMode accepts only 0 and 2. Switch 1 am rejects
+       2 with 128-506, and the SDK aborts on that. Switch 1's FastLoad (boost
+       the CPU) is 1, as libnx names it (ApmCpuBoostMode_FastLoad). Its 2 is
+       a power-saving mode. */
     {O2N_IF_AM_COMMON_STATE, 66, 0, 2, 1, "SetCpuBoostMode FastLoad"},
 };
 
@@ -653,11 +651,11 @@ static uint32_t g_xarg_logged; /* bit per k_xarg entry */
    The callers in the game's SDK show which command each uses. 0 to 2 are
    the roots of the Switch 1 services audin:u, audout:u and audren:u, which
    the runtime opens and hands out; the Switch 2 SDK then talks to them
-   directly. Eden's Switch 2 notes found 1 and 2 by trial on Switch 2 titles,
-   served by Switch 1 implementations. 3 has no Switch 1 service and is
-   answered with an error. The game's own aud:u handle is a real session
-   (sm is asked for audout:u in its place) that only ever carries control
-   requests; its CMIF commands are answered here. */
+   directly (Eden's Switch 2 notes serve 1 and 2 the same way). 3 has no
+   Switch 1 service and is answered with an error. The game's own aud:u
+   handle is a real session (sm is asked for audout:u in its place) that
+   only ever carries control requests; its CMIF commands are answered
+   here. */
 static const char *const k_aud_children[] = {"audin:u", "audout:u", "audren:u"};
 static uint32_t g_aud_logged; /* bit per command */
 
@@ -682,24 +680,25 @@ static void caps_save(O2nIpcCall *c, void *msg, size_t cap);
 /* Library applet IDs. The Switch 2 SDK asks for the Switch 1 library
    applets by new IDs: 0x01000000 plus the Switch 1 ID (libnx AppletId), and
    0x01020011 for the keyboard (nn::swkbd::ShowKeyboard; the modeless
-   keyboard asks for 0x01010011). Read in one title's SDK, each creator's
+   keyboard asks for 0x01010011). In the Switch 2 SDK, each creator's
    applet is the Switch 1 one of the same number: 0x0A parental
    authentication, 0x0B amiibo settings, 0x0C the controller applets, 0x0D
    data erase, 0x0E nn::err::ShowError, 0x10 the user selector, 0x12 the Mii
    editor, 0x13 the web page, 0x14 the shop, 0x15 the album, 0x17 the
    offline page, 0x18 the lobby page (Switch 1 login share, which libnx's
    lobby page uses too), 0x1A My Page. The user selector's modes 13 to 16
-   ask for 0x22, 0x50, 0x51 and 0x52, the IDs a 2025 Switch 1 SDK's selector
-   uses for those modes. Its other IDs go out unchanged: a Switch 1 SDK
+   ask for 0x22, 0x50, 0x51 and 0x52, the IDs a recent Switch 1 SDK's
+   selector uses for those modes. Its other IDs go out unchanged: a Switch 1 SDK
    creates something else for the same call (the share page 0x37 and the
    offline pages 0x32 and 0x33, which it opens as 0x18 and 0x17) or nothing
    at all (0x24, 0x25, 0x28, save data backup 0x01010025 and 0x01020025,
    the modeless keyboard 0x01010011, the chat applets 0x010X0065). The
-   reference HLE maps 0x01020011 and 0x0100000C (FromNx2AppletId). On hardware (firmware 23.5.0), am created
-   0x01020011, the applet then ended abnormally (GetResult 2128-0035) and the
-   SDK aborted; created as 0x11, the keyboard worked. That the other applets
-   accept the Switch 2 SDK's arguments is unverified (the error applet's
-   argument is the Switch 1 layout: a 0x20-byte header and result). */
+   reference HLE maps 0x01020011 and 0x0100000C (FromNx2AppletId). Switch 1
+   am creates 0x01020011, but the applet then ends abnormally (GetResult
+   2128-0035) and the SDK aborts. Created as 0x11, the keyboard works. The
+   other applets get the Switch 2 SDK's arguments unchanged (the error
+   applet's argument has the Switch 1 layout: a 0x20-byte header and
+   result). */
 static uint32_t applet_id_s1(uint32_t id)
 {
     if (id == 0x01020011u) {
@@ -980,10 +979,10 @@ void o2n_ipc_set_writable(bool (*fn)(uint64_t addr, uint64_t size))
    and a digit (nn::audio::common::GetCurrentRevision: 0x3f764552, "REv?"),
    and its own GetRevisionNumber and CheckValidRevision give "REv"+n and
    "REV"+n the same number n (1 to 15), so both gate the same features. A
-   Switch 1's audren:u knows only "REV"+n: on hardware (firmware 23.5.0)
-   GetWorkBufferSize with "REv?" returned 0xc0299 (audio, description 1537)
-   and the SDK aborted on it. The revision goes out in four words, each
-   rewritten here from "REv" to "REV" (only that form, the digit kept):
+   Switch 1's audren:u knows only "REV"+n: GetWorkBufferSize with "REv?"
+   returns 0xc0299 (audio, description 1537) and the SDK aborts on it. The
+   revision goes out in four words, each rewritten here from "REv" to "REV"
+   (only that form, the digit kept):
    - IAudioRendererManager (the audren:u root) commands 0, 1 and 3
      (OpenAudioRenderer, GetWorkBufferSize, OpenAudioRendererForManual-
      Execution) start with the 0x34-byte renderer parameter, its revision at
@@ -1037,14 +1036,12 @@ typedef struct {
    (KPageTableBase::LockForMapDeviceAddressSpace). Lazy memory the game has
    not touched is not mapped, so the attach fails and the pool stays
    unattached, with no error for the update. A game waiting for the pool's
-   state to read attached then sends updates forever (Fast Fusion: a 128 MiB
-   wave buffer, its sounds loaded at the start of it; seen on hardware).
-   So such a pool is mapped before the update goes out (with that, Fast
-   Fusion's pools attached at the first update, seen on hardware). Once attached, the
-   kernel marks it shared with a device, and reclaims leave it alone
-   (reclaim.c, plain). A reclaim that takes pages back before the service
-   maps them fails that one attach; the next update asks again and the pool
-   is mapped again. */
+   state to read attached then sends updates forever (for example a large
+   wave buffer with its sounds loaded only at its start). So such a pool is
+   mapped before the update goes out. Once attached, the kernel marks it
+   shared with a device, and reclaims leave it alone (reclaim.c, plain). A
+   reclaim that takes pages back before the service maps them fails that
+   one attach. The next update asks again and the pool is mapped again. */
 #define AUD_POOL_BYTES 0x20u
 #define AUD_POOL_REQUEST_ATTACH 4u
 #define AUD_POOL_LOGS 8u
@@ -1145,16 +1142,12 @@ static void aud_revision(O2nIpcCall *c, void *msg, size_t cap)
    Switch 2 SDK only, 1 for 1920x1080 (nn::album::GetImageWidth/Height); the
    Switch 2 default also sets the bytes at +0x30 and +0x31 to 1, which the
    Switch 1 default leaves 0 (their meaning is unknown). Every other field is
-   the same. A Switch 1 caps:su refused a Switch 2 1920x1080 save with 0x11ace
-   (seen on hardware, firmware 23.5.0; the request itself was not logged, so
-   the two bytes are as read in the SDK, and which difference the service
-   refuses is unknown). So the runtime sends the Switch 1
-   form: both bytes 0 and, for a 1920x1080 picture, a 1280x720 copy (each
-   output pixel the area average of the 1.5 x 1.5 input pixels it covers)
-   in runtime scratch memory, freed after the reply. The game's picture is
-   not changed. Confirmed on hardware: a 205 request as described (picture
-   0x7e9000 bytes, size 1, both bytes 1) saved after the conversion, as a
-   1280x720 picture. */
+   the same. A Switch 1 caps:su refuses a Switch 2 1920x1080 save with
+   0x11ace (which of the two differences it refuses is not known). So the
+   runtime sends the Switch 1 form: both bytes 0 and, for a 1920x1080
+   picture, a 1280x720 copy (each output pixel the area average of the
+   1.5 x 1.5 input pixels it covers) in runtime scratch memory, freed after
+   the reply. The game's picture is not changed. */
 #define CAPS_ATTR_SIZE 0x40u
 #define CAPS_S1_W 1280u
 #define CAPS_S1_H 720u
@@ -1355,12 +1348,12 @@ static bool applet_line(void)
      text grouping (8 x u32)      0x490      0x3d4
      cancel button disabled (u8)  0x48e      0x4b5
      trigger (u8)                 0x48f      0x4c3
-   On hardware the Switch 1 keyboard read the Switch 2 bytes in its own
-   places: the game had asked for UTF-8 (0x3aa = 1), the keyboard saw 0 at
-   0x3bd and returned UTF-16, and the game kept the first letter. Everything
-   in the table moves to its Switch 1 place, except the user dictionary, the
-   customized dictionary and the text check, which stay off: their Switch 2
-   formats (the entries, the check exchange) are not known. */
+   Unchanged, the Switch 1 keyboard reads the wrong bytes: a game that asks
+   for UTF-8 (0x3aa = 1) gets UTF-16 (0 at 0x3bd) and keeps only the first
+   letter. Everything in the table moves to its Switch 1 place, except the
+   user dictionary, the customized dictionary and the text check, which
+   stay off: their Switch 2 formats (the entries, the check exchange) are
+   not known. */
 bool o2n_ipc_kbd_config_fix(uint8_t *cfg, uint64_t size, O2nKbdFix *f)
 {
     if (size != O2N_KBD_GEN2_SIZE) {
@@ -1777,9 +1770,9 @@ static bool write_plain_reply(void *msg, size_t cap, uint32_t result, const uint
 }
 
 /* sm GetServiceHandle(name) on the game's sm session, built in msg (the
-   game's request there has been read). TIPC, as sm speaks since 12.0.0 and
-   as the game's own requests went (run 17: "ipc sm: tipc 1"). Returns the
-   session in *out, or the kernel / sm result. */
+   game's request there has been read). TIPC, which sm speaks since 12.0.0
+   and the game's own requests use. Returns the session in *out, or the
+   kernel / sm result. */
 static uint32_t sm_get(const O2nIpcCall *c, void *msg, size_t cap, const char *name,
                        uint32_t *out)
 {
@@ -1853,9 +1846,9 @@ static bool aud_command(O2nIpcCall *c, void *msg, size_t cap)
    The Switch 2 SDK's pl:u proxy (nn::pl::sharedresource, the vtable that
    GetPlatformSharedResourceManager installs) keeps the Switch 1 commands 0
    to 6 and adds 2000, 2010, 2020 and 2100. A Switch 1 pl:u closes the
-   session on 2010 (on hardware, firmware 23.5.0: kernel 0xf601, and the SDK
-   aborted with 0x25a0b). The runtime answers the new ones from Switch 1
-   commands on the same session:
+   session on 2010 (kernel 0xf601, and the SDK then aborts with 0x25a0b).
+   The runtime answers the new ones from Switch 1 commands on the same
+   session:
      2000  (no arguments) -> copy handle: the font shared memory, u32 its
            size. nn::pl::GetBuiltInFontData maps it once, with that size.
            Switch 1 command 4 (GetSharedMemoryNativeHandle) gives the
@@ -1870,9 +1863,9 @@ static bool aud_command(O2nIpcCall *c, void *msg, size_t cap)
            (GetSharedMemoryAddressOffset) and 2 (GetSize) give the rest, for
            the same type number: types 0 to 5 are the Switch 1 shared font
            types in the same order (nxnative's notes, from a Switch 2 game's
-           font file table; unverified for every game). A type the Switch 1
-           service rejects gets its error. The flag argument is not used
-           and the flag bit is 0 (meaning unknown).
+           font file table). A type the Switch 1 service rejects gets its
+           error. The flag argument is not used and the flag bit is 0
+           (meaning unknown).
      2020  (A buffer: the font types, one byte each; u64 language code, u8
            flag) -> B buffer: one 12-byte entry (as 2010's) per font, u8
            loaded at 0, u32 entry count at 4 (GetBuiltInFontDataSet: at most
@@ -2299,18 +2292,18 @@ static bool local_command(const O2nIpcCall *c, uint32_t cmd, const void *msg, si
 /* --- fsp-srv: the game's clones share its one session ------------------------
    Atmosphère's ams.mitm takes at most 61 fsp-srv sessions at once for every
    program it intercepts (all but the system modules: homebrew sysmodules,
-   the HOME menu, applets, games). On hardware the Switch 2 SDK cloned its
-   fsp-srv session 4 times (5 sessions); with the launcher's own, the game's
-   process held 8, the HOME menu's album could no longer start hbmenu over
-   it, and the console froze (ams.mitm aborts when it cannot take a session,
-   and sm then waits on it for ever). A probe without a game found 5 free.
-   So CloneCurrentObject (control 2) and CloneCurrentObjectEx (control 4)
-   on the game's fsp-srv session are answered here with the same handle:
-   the clones share the session's domain anyway, and the kernel queues
-   requests from several threads on one session. The game's RomFS does not
-   go through these sessions (the runtime serves fsp-srv 200). A close of a
-   shared session, the close request and the CloseHandle that follows,
-   drops one reference; the last one closes it for real. */
+   the HOME menu, applets, games). The Switch 2 SDK clones its fsp-srv
+   session 4 times (5 sessions). With the launcher's own, the game's
+   process holds 8, too many for the HOME menu's album to start hbmenu over
+   it: ams.mitm aborts when it cannot take a session, sm then waits on it
+   for ever, and the console freezes. So CloneCurrentObject (control 2) and
+   CloneCurrentObjectEx (control 4) on the game's fsp-srv session are
+   answered here with the same handle: the clones share the session's
+   domain anyway, and the kernel queues requests from several threads on
+   one session. The game's RomFS does not go through these sessions (the
+   runtime serves fsp-srv 200). A close of a shared session (the close
+   request and the CloseHandle that follows) drops one reference. The last
+   one closes it for real. */
 static bool fs_clone(O2nIpcCall *c, void *msg, size_t cap)
 {
     uint32_t h = c->handle, refs = 0;

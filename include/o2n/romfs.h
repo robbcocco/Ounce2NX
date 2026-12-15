@@ -99,6 +99,53 @@ int o2n_romfs_part_index(const char *name);
 bool o2n_romfs_part_at(const uint64_t *sizes, uint32_t n, uint64_t off, uint32_t *part,
                        uint64_t *in_part, uint64_t *left);
 
+/* A packed RomFS: the folder <romfs folder>.o2n-pack holds an index and the
+   tree's file data in parts 0, 1, ... (each below 4 GiB, read as one run of
+   bytes, as the parts of a big file above). Every file of the tree is a range
+   of that data, so a RomFS of tens of thousands of files is a few files on
+   the card (tools/host/o2n_romfs_pack.py writes it, scripts/sdftp.py
+   push-romfs copies it). The runtime serves it in place of the romfs folder
+   when the folder holds an index.
+     index, little endian:
+       0x00  magic "O2NRPAK1"
+       0x08  u32 entry count, u32 part count (1 to O2N_ROMFS_PART_MAX)
+       0x10  u64 data size (the parts' sizes added up)
+       0x18  u64 size of each part
+       then  the entries, each at an 8-byte aligned offset: u64 offset in the
+             data, u64 size, u16 flags (O2N_ROMFS_PACK_DIR: an empty
+             directory, offset and size 0), u16 path length, the path
+             (relative to the romfs folder, '/'-separated, no NUL)
+   The index ends with the last entry. */
+#define O2N_ROMFS_PACK_SUFFIX ".o2n-pack"
+#define O2N_ROMFS_PACK_INDEX "index"
+#define O2N_ROMFS_PACK_MAGIC "O2NRPAK1"
+#define O2N_ROMFS_PACK_DIR 1u
+#define O2N_ROMFS_PACK_MAX_ENTRIES (1u << 20)
+
+typedef struct {
+    uint32_t count, parts;
+    uint64_t data_size;
+    uint64_t sizes[O2N_ROMFS_PART_MAX];
+    size_t next;    /* offset of the next entry */
+    uint32_t taken; /* entries read */
+} O2nRomfsPackIndex;
+
+typedef struct {
+    uint64_t offset, size;
+    bool dir;
+    const char *path; /* into the index, path_len bytes, not NUL-terminated */
+    uint32_t path_len;
+} O2nRomfsPackItem;
+
+/* Checks the header of an index of len bytes (magic, counts, part sizes that
+   add up to the data size). Returns 0, or -1 with err set. */
+int o2n_romfs_pack_open(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix, char *err,
+                        size_t errsz);
+/* The next entry into *it: 1, 0 after the last (which must end the index),
+   or -1 with err set (a range past the data, a bad path, a cut entry). */
+int o2n_romfs_pack_next(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix,
+                        O2nRomfsPackItem *it, char *err, size_t errsz);
+
 /* RomFS overlay pack: byte ranges of RomFS files served from another file
    instead (movies.pack in the game's folder; tools/host/o2n_movies.py makes
    it with movies re-encoded to a smaller size). A range keeps its file's

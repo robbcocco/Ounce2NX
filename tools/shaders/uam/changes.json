@@ -37,6 +37,32 @@
       "id": "6f5c8745a605bd60",
       "what": "uam --o2n-id prints the source id",
       "rule": []
+    },
+    {
+      "id": "c58abcd065ab8d34",
+      "what": "a shader with more temporaries than TGSI indexes gets Mesa's merge by live range instead of failing; every other shader compiles as before",
+      "rule": []
+    },
+    {
+      "id": "2bf21eb582484388",
+      "what": "a geometry shader with the line '#pragma o2n_gs_passthrough' is a pass-through one (header bit 24 and the attribute skip mask); every other shader compiles as before",
+      "rule": [
+        {"glsl": "o2n_gs_passthrough"}
+      ]
+    },
+    {
+      "id": "6ce34ac323909363",
+      "what": "a pass-through geometry shader's attribute skip mask is all 0 (it had a bit for each attribute word the shader writes, and a Switch 1 then ignored the viewport mask the shader wrote); every other shader compiles as before",
+      "rule": [
+        {"glsl": "o2n_gs_passthrough"}
+      ]
+    },
+    {
+      "id": "5b915a8c7a831351",
+      "what": "a pixel shader with the line '#pragma o2n_omap <map>' (the translator's, from the Switch 2 header's output map) lists only the colour components the map lists: the GPU leaves the others of a target as they are (it listed all four and wrote whatever the unwritten registers held into the others); every other shader compiles as before",
+      "rule": [
+        {"glsl": "o2n_omap"}
+      ]
     }
   ]
 }

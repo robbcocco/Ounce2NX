@@ -1,10 +1,10 @@
 #pragma once
 
 /*
- * Memory reads a stall report makes for a game's private profile: what a
- * waiting thread's registers lead to, a few pointers deep. The expressions,
- * like the addresses in them, live only in the private profile (game.ini),
- * never in runtime code.
+ * Memory reads a stall report makes for a game's profile: what a waiting
+ * thread's registers lead to, a few pointers deep. The expressions, like
+ * the addresses in them, live only in the game profile (game.ini), never in
+ * runtime code.
  *
  *   stall_dump = <module>+0x<offset> <register><steps>:0x<size>
  *
@@ -12,8 +12,9 @@
  * <module>+<offset>. The value starts as that register, as the game had it
  * at its svc; each step then is "+0x<n>" or "-0x<n>" (add) or ">" (load the
  * 8-byte word at the value). The register is x0..x30 or sp; at a svc and at
- * a game_log call only x19..x28 are known, at a probe (o2n/gamelog.h) all. The report shows <size> bytes at the result:
- * up to O2N_PEEK_SIZE_MAX in the log, as words; a larger size (up to
+ * a game_log call only x19..x28 are known, at a probe (o2n/gamelog.h) all.
+ * The report shows <size> bytes at the result: up to O2N_PEEK_SIZE_MAX in
+ * the log, as words; a larger size (up to
  * O2N_PEEK_FILE_MAX) goes to stall-dumps.bin in the log folder
  * and the log names its record.
  * Example: "main+0x1234 x22+0x10>>:0x38" reads the word at x22 + 0x10,
@@ -73,6 +74,14 @@ typedef struct {
     uint8_t op;
     char text[O2N_PEEK_TEXT_MAX]; /* the test, for the log */
 } O2nPeekCond;
+
+/* A value a probe logs (game.ini probe_values, o2n/gamelog.h):
+ *
+ *   <module>+0x<offset> <register><steps>
+ *
+ * with the register and steps as above; size unused, text the expression.
+ * False on any syntax error. */
+bool o2n_peek_parse_value(const char *value, O2nPeek *out);
 
 /* Parses the value of one probe_if line. False on any syntax error. */
 bool o2n_peek_parse_cond(const char *value, O2nPeekCond *out);

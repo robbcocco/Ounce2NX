@@ -465,7 +465,8 @@ static void edge_set(double *dir, double *len, double w, double la, double lb, d
 }
 
 /* EASU at the output pixel x, y of the crop upscaled 2x, in one pass as
-   AMD writes it (the runtime's shader before its analysis was split off). */
+   AMD writes it (the runtime's shaders run the analysis as a pass of its
+   own). */
 static void edge_easu(uint32_t x, uint32_t y, double *out)
 {
     double px = (x + 0.5) * 0.5 + O2N_UP_EDGE_CROP_XY - 0.5;

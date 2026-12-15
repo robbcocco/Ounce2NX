@@ -4,7 +4,7 @@
  * count: a reader that sees the writer at work, or the count change under
  * it, tries again and after a few tries gives up). nvn.c keeps the GPU
  * memory blocks the runtime gave the game in one, so a buffer address the
- * game gives is sorted in a binary search instead of a walk over every pool
+ * game gives is found with a binary search instead of a walk over every pool
  * (nvn.c, game_buf_addr), and the replay finds the CPU address of GPU
  * memory the same way (each span keeps its block's pool offset in aux).
  * Portable: tested on the host.
