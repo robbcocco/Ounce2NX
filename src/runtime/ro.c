@@ -13,6 +13,7 @@
 #include <switch.h>
 #include <sys/stat.h>
 
+#include "o2n/heapalias.h"
 #include "o2n/config.h"
 #include "o2n/gamelog.h"
 #include "o2n/gate.h"
@@ -46,15 +47,18 @@ static void op_hold(void *ctx, uint64_t a, uint64_t a_size, uint64_t b, uint64_t
 
 /* Memory state Normal (5: heap and MapPhysicalMemory memory), read-write,
    no attribute: what svcMapProcessCodeMemory takes as its source (kernel
-   source, KPageTableBase::MapCodeMemory). */
+   source, KPageTableBase::MapCodeMemory). In the heap as code-memory
+   aliases (o2n/heapalias.h) state 9 too: op_map maps the memory behind it. */
 static bool op_plain(void *ctx, uint64_t addr, uint64_t size)
 {
     (void)ctx;
     for (uint64_t at = addr; at < addr + size;) {
         MemoryInfo mi;
         u32 pi;
-        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.type != 0x05 || mi.perm != Perm_Rw ||
-            mi.attr != 0) {
+        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) ||
+            (mi.type != 0x05 &&
+             !(mi.type == MemType_ModuleCodeMutable && o2n_heap_inside(at, 1))) ||
+            mi.perm != Perm_Rw || mi.attr != 0) {
             if (g_plain_logged++ < 4) {
                 O2N_ERR("ldr:ro: 0x%lx: memory 0x%lx..0x%lx has state 0x%x, perm %u, attr 0x%x; "
                         "a module's memory must be plain read-write (0x5, 3, 0)",
@@ -118,12 +122,28 @@ static uint64_t op_find(void *ctx, uint64_t size)
     return (uint64_t)(uintptr_t)virtmemFindCodeMemory(size, CODE_GUARD);
 }
 
+/* A source in the aliased heap is taken back from the game's address and
+   mapped from the memory behind it (o2n_heap_lend), which the kernel takes
+   as plain memory; on a failure, or when the module is unmapped, it is shown
+   at the game's address again. While the module is mapped the source cannot
+   be touched, as on the Switch. */
 static uint32_t op_map(void *ctx, uint64_t dst, uint64_t src, uint64_t size)
 {
     (void)ctx;
     uint32_t rc;
     Handle self = o2n_loader_self(&rc);
-    return self ? svcMapProcessCodeMemory(self, dst, src, size) : rc;
+    if (!self) {
+        return rc;
+    }
+    uint64_t from = o2n_heap_lend(src, size, &rc);
+    if (!from) {
+        return rc;
+    }
+    rc = svcMapProcessCodeMemory(self, dst, from, size);
+    if (rc && from != src) {
+        o2n_heap_reshow(src, size);
+    }
+    return rc;
 }
 
 static uint32_t op_unmap(void *ctx, uint64_t dst, uint64_t src, uint64_t size)
@@ -131,7 +151,17 @@ static uint32_t op_unmap(void *ctx, uint64_t dst, uint64_t src, uint64_t size)
     (void)ctx;
     uint32_t rc;
     Handle self = o2n_loader_self(&rc);
-    return self ? svcUnmapProcessCodeMemory(self, dst, src, size) : rc;
+    if (!self) {
+        return rc;
+    }
+    uint64_t from = o2n_heap_b(src);
+    rc = svcUnmapProcessCodeMemory(self, dst, from, size);
+    if (!rc && from != src) {
+        /* The module is gone either way: a failed show is counted
+           (o2n_heap_reshow) and healed by the next touch. */
+        o2n_heap_reshow(src, size);
+    }
+    return rc;
 }
 
 static uint32_t op_protect(void *ctx, uint64_t addr, uint64_t size, uint32_t perm)
@@ -279,19 +309,21 @@ static uint32_t load(O2nIpcRoReq *q)
     o2n_snprintf(pn, sizeof(pn), "%s.patch", m->name);
     gate_name(pn, m->start, m->base);
     const O2nRewriteStats *st = &info.st;
-    O2N_INFO("ldr:ro: %s build %s from 0x%lx (0x%lx bytes; text 0x%lx, ro 0x%lx, data 0x%lx; bss "
-             "0x%lx bytes from 0x%lx): its SHA-256 is in a registered NRR; ret_pac %u nop %u rcpc "
-             "%u lse %u svc %u tick %u; patch area 0x%lx bytes, %lu words used; %d hook(s); %d "
-             "game_log/probe(s); %d profile patch(es); %u map retr%s; %lu ms",
-             m->name, bid, (unsigned long)m->nro_src, (unsigned long)m->nro_size,
-             (unsigned long)m->text_size, (unsigned long)m->ro_size,
-             (unsigned long)(m->nro_size - m->text_size - m->ro_size), (unsigned long)m->bss_size,
-             (unsigned long)m->bss_src, st->sites[O2N_SITE_RET_PAC], st->sites[O2N_SITE_NOP],
-             st->sites[O2N_SITE_RCPC], st->sites[O2N_SITE_LSE], st->sites[O2N_SITE_SVC],
-             st->sites[O2N_SITE_TICK], (unsigned long)m->patch_size,
-             (unsigned long)info.patch_used, info.hooks, info.entries, info.patches,
-             info.map_retries,
-             info.map_retries == 1 ? "y" : "ies", ms);
+    O2N_INFO_LONG("ldr:ro: %s build %s from 0x%lx (0x%lx bytes; text 0x%lx, ro 0x%lx, data "
+                  "0x%lx; bss 0x%lx bytes from 0x%lx): its SHA-256 is in a registered NRR; "
+                  "ret_pac %u nop %u rcpc %u lse %u svc %u tick %u; patch area 0x%lx bytes, %lu "
+                  "words used; %d hook(s); %d game_log/probe(s); %d profile patch(es); %u map "
+                  "retr%s; %lu ms",
+                  m->name, bid, (unsigned long)m->nro_src, (unsigned long)m->nro_size,
+                  (unsigned long)m->text_size, (unsigned long)m->ro_size,
+                  (unsigned long)(m->nro_size - m->text_size - m->ro_size),
+                  (unsigned long)m->bss_size, (unsigned long)m->bss_src,
+                  st->sites[O2N_SITE_RET_PAC], st->sites[O2N_SITE_NOP],
+                  st->sites[O2N_SITE_RCPC], st->sites[O2N_SITE_LSE], st->sites[O2N_SITE_SVC],
+                  st->sites[O2N_SITE_TICK], (unsigned long)m->patch_size,
+                  (unsigned long)info.patch_used, info.hooks, info.entries, info.patches,
+                  info.map_retries,
+                  info.map_retries == 1 ? "y" : "ies", ms);
     O2N_INFO("mapped %-8s at 0x%lx (patch area at 0x%lx)", m->name, (unsigned long)m->base,
              (unsigned long)m->start);
     return 0;

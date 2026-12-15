@@ -2,9 +2,9 @@
 // run scripts/o2n_cave.py on this file after a change.
 //
 // The race's fog effect (C3dFxVolumetricFog, type 0x26) fills a 3D volume
-// each frame in a compute pass (shader volumetricfog, draw dump P6131:
-// 14x8 groups, each lane walks one column of the volume) and the scene and
-// the transparent draws read it. The volume is froxels across
+// each frame in a compute pass (shader volumetricfog: 14x8 groups, each
+// lane walks one column of the volume) and the scene and the transparent
+// draws read it. The volume is froxels across
 // (C3dFxVolumetricFog.froxels, +0x3c: 106 in the race, about a sixth of
 // the 640x360 render width, an eighteenth of the 1920 the game was made
 // for), froxels times the target's height over its width down (59), and
@@ -21,8 +21,6 @@
 // cells, each column half as long. The fog gets coarser, most of all where
 // light shafts cross it. The renderer's first word, pacibsp, is a no-op on
 // the Switch 1 and is left out; w9 is free at a function's start.
-//
-// Unverified on the console. The wording is provisional.
 
 //! base = 0x2b0
 //! option = vfog:game off Volumetric fog: Game's choice

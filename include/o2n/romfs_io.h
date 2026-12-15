@@ -8,8 +8,8 @@
  * runtime's own fsp-srv session (it stays open after the runtime's sm
  * session closes), checks one read against stdio, then registers the image
  * with ipc.c for fsp-srv command 200. The console refuses open files past
- * about 500 (FS 2-5024 at the 506th, one title of 3355 files), so the
- * files past that budget are opened when first read: at most
+ * about 500 (FS 2-5024), so the files past that budget are opened when
+ * first read: at most
  * O2N_ROMFS_LAZY_OPEN of them at once, the least recently read one closed
  * for another.
  *
@@ -34,6 +34,9 @@ typedef struct O2nRomfsHandle {
     uint32_t nparts;
     const struct O2nRomfsHandle *parts;
     const uint64_t *part_sizes;
+    /* Where the file's data starts in the file (or the run of parts): a
+       packed RomFS (o2n/romfs.h) keeps every file in its data parts. */
+    uint64_t base;
 } O2nRomfsHandle;
 
 /* Files open from boot, and files opened when first read open at once. */

@@ -113,8 +113,8 @@ static const uint16_t gfx_cmds[] = {10, 1000, 1010, 1020, 1030, 1040, 1050};
 /* fsp-srv IFileSystemProxy. Not classified command by command: unlike am, fs
    answers a command it does not know with an error. 200
    OpenDataStorageByCurrentProcess returns the title's RomFS, which the
-   installed NSP does not carry (the console answered 2-1001, partition not
-   found, run 12); the runtime serves the dump's RomFS instead. */
+   installed NSP does not carry (fs answers 2-1001, partition not found).
+   The runtime serves the dump's RomFS instead. */
 static const uint16_t fs_rt[] = {200};
 static const Child fs_child[] = {{200, O2N_IF_FS_ROM_STORAGE}};
 /* IStorage: 0 Read, 1 Write, 2 Flush, 3 SetSize, 4 GetSize, 5 OperateRange. */

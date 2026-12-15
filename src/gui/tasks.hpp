@@ -22,6 +22,7 @@ struct Task
     double total = 0;
     std::string unit;
     std::string text;
+    std::string left;  // the time left, when the engine judges it ("about 1 h left")
     bool stopAsked = false; // Stop was pressed: its end is no failure
     std::string code;  // the last failure ("stopped" after a Stop)
     std::string error;

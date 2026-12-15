@@ -95,7 +95,7 @@ void o2n_s2_stpl_set_hold(uint32_t hold)
 }
 
 /* The SDK's own aborts unless its GameShare library was initialized, which
-   the Initialize above leaves alone. One title sets the features right after
+   the Initialize above leaves alone. A game can set the features right after
    Initialize, before it opens a session. */
 void o2n_s2_stpl_set_features(uint32_t features)
 {
@@ -105,9 +105,9 @@ void o2n_s2_stpl_set_features(uint32_t features)
 
 /* The SDK shows its matchmaking applet (0x01000024, which a Switch 1 does
    not have) and answers 0x3d1f when it ends with no guest, leaving the
-   session info alone (read in one title's SDK). On a Switch 1 no guest can
-   join, so that is the answer. One title then takes the GameShare start as
-   ended without showing an error, and finalizes. */
+   session info alone. On a Switch 1 no guest can join, so that is the
+   answer. A game then takes the GameShare start as ended without showing an
+   error, and finalizes. */
 #define STPL_RC_NO_GUEST 0x3d1fu
 
 uint32_t o2n_s2_stpl_open_matchmake(void *session, const void *config)
@@ -119,8 +119,8 @@ uint32_t o2n_s2_stpl_open_matchmake(void *session, const void *config)
     return STPL_RC_NO_GUEST;
 }
 
-/* No session is ever opened here (above), so there is none to close. One
-   title's GameShare streaming step queues CloseSession when it is asked to
+/* No session is ever opened here (above), so there is none to close. A
+   game's GameShare streaming step can queue CloseSession when it is asked to
    quit, which can happen before its no-guest finalize has ended the step. */
 void o2n_s2_stpl_close_session(void)
 {
@@ -141,6 +141,16 @@ int o2n_s2_stpl_pad_states(void *out, int n, const void *id)
     (void)n;
     (void)id;
     FIRST("nn::streamplay::GetGuestPadStates: no guest pad (0 states)");
+    return 0;
+}
+
+/* The SDK aborts unless its GameShare library was initialized, which the
+   Initialize above leaves alone. The guest pad, six-axis, Jcms and
+   vibration reads instead answer a disconnected guest from SDK code. There
+   is never a guest; 0 is the vertical hold. */
+uint32_t o2n_s2_stpl_guest_hold(void)
+{
+    FIRST("nn::streamplay::GetGuestNpadJoyHoldType: no guest (vertical, 0)");
     return 0;
 }
 
@@ -180,6 +190,24 @@ void o2n_s2_jcms_state(void *out, const uint32_t *handle)
     if (out) {
         o2n_memset(out, 0, 32);
     }
+}
+
+/* As GetJcmsState: one cleared state, if there is room for one. */
+int o2n_s2_jcms_states(void *out, int n, const uint32_t *handle)
+{
+    (void)handle;
+    FIRST("nn::hid::GetJcmsStates: one cleared state (no sensor connected)");
+    if (!out || n < 1) {
+        return 0;
+    }
+    o2n_memset(out, 0, 32);
+    return 1;
+}
+
+void o2n_s2_jcms_stop(const uint32_t *handle)
+{
+    (void)handle;
+    FIRST("nn::hid::StopJcms: no sensor to stop");
 }
 
 void o2n_s2_nmouse_initialize(void *work, size_t size, int w, int h)
@@ -254,15 +282,14 @@ void o2n_s2_nmouse_config(const void *config)
 
 /* The Switch 2 SDK's nn::nifm::GetCurrentNetworkProfile asks IGeneralService
    for command 101, a 0x1b4-byte profile (sf::NetworkProfileDataV2). A
-   Switch 1's nifm does not have it: a 2025 Switch 1 SDK's proxy for that
+   Switch 1's nifm does not have it: a recent Switch 1 SDK's proxy for that
    interface ends at command 57. A Switch 1 server answers a command it does
-   not know with an error (fs) or closes the session (am); what nifm does is
-   not observed. The SDK's GetCurrentProxySetting calls it. This
-   does what the SDK function does, with Switch 1 command 5 in place of 101:
-   GetCurrentNetworkProfile in the older 0x17c-byte layout
-   (sf::NetworkProfileDataV1), which a Switch 1 SDK asks for and the Switch 2
-   SDK's proxy still has. The SDK's own converter turns that layout into its
-   NetworkProfileDataV2 (both read in one title's SDK). */
+   not know with an error (fs) or closes the session (am). The SDK's
+   GetCurrentProxySetting calls it. This does what the SDK function does,
+   with Switch 1 command 5 in place of 101: GetCurrentNetworkProfile in the
+   older 0x17c-byte layout (sf::NetworkProfileDataV1), which a Switch 1 SDK
+   asks for and the Switch 2 SDK's proxy still has. The SDK's own converter
+   turns that layout into its NetworkProfileDataV2. */
 #define NIFM_V1_SIZE 0x17cu
 #define NIFM_SLOT_RELEASE 1u
 #define NIFM_SLOT_CMD5 7u /* proxy vtable offset 56 */

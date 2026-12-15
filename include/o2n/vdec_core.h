@@ -12,12 +12,10 @@
  *     queue of O2N_VD_FIFO), with a sync handle that is reached when a
  *     picture lands in it, as after a Release. The SDK's movie player
  *     registers, acquires, arms a sync point event and starts the decoder
- *     with no Release in between: a handle reached at once let its output
- *     thread ask an empty buffer for its picture after Start (3604), and the
- *     player then read a frame it never got (nxnative a41f0270, Mario Kart
- *     World). Mario Tennis Fever's one menu crash fits
- *     it (read from the crash and the player's code; unverified on the
- *     console: the decoder now logs such early reads);
+ *     with no Release in between: a handle reached at once would let its
+ *     output thread ask an empty buffer for its picture after Start (3604),
+ *     and the player would then read a frame it never got (the decoder logs
+ *     such early reads);
  *   - Acquire takes the oldest acquirable index and its sync handle
  *     (O2N_VD_RC_NONE when there is none);
  *   - Release gives the buffer to the decoder to fill and makes it

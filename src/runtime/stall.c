@@ -336,7 +336,7 @@ void o2n_stall_arm(void)
     g_base_frames = g_last_frames = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
     g_last_change = armGetSystemTick();
     snap_svc();
-    g_armed = true;
+    __atomic_store_n(&g_armed, true, __ATOMIC_RELEASE); /* the relief's thread reads it */
 }
 
 static void snap_thread(Snap *s)
@@ -674,28 +674,21 @@ static void gap_sample(uint32_t gap, uint64_t ms, uint32_t frame)
    sample) and counted: the 64-byte block of its pc, its exact pc, its lr and
    the return addresses of the first PROF_DEPTH - 1 frames, each by depth.
    The exact pc says which instruction of a hot block the thread waits at (a
-   load that misses the cache, or a long dependency chain): one hardware run
-   sampled one 16-instruction block of a hash loop twice as
-   often as its share of the instructions run. In another run,
-   the freeze samples (two a freeze) put a 5 s save freeze in
-   three functions with three and two samples; that cannot say which code to
-   change. By depth, because the outer frames of such a thread are the same
-   in every sample and would fill an "anywhere on the stack" list. When no
-   game thread is busy at the first look, the supervisor looks again every
-   100 ms until one is (up to 5 s into the freeze; longer with nothing busy
-   is a wait): one run lost the profile of a 1.7 s save
-   freeze because the save thread was in a short wait at that one look.
+   load that misses the cache, or a long dependency chain). Counts are by
+   depth because the outer frames of such a thread are the same in every
+   sample and would fill an "anywhere on the stack" list. When no game thread
+   is busy at the first look, the supervisor looks again every
+   PROF_RETRY_MS until one is, up to PROF_RETRY_UNTIL_MS into the freeze
+   (longer with nothing busy is a wait), so a thread that was in a short
+   wait at the first look is not missed.
 
    Long frames in a row share one profile: it is logged once PROF_JOIN_FRAMES
-   frames have passed without another long one. On the console,
-   the game saves in steps, one step of about 300 ms CPU
-   time a frame for 4 to 7 frames. Each of those frames got its own profile,
-   which began at 300 ms, so each had 1 or 2 samples. Starting at 100 ms and
-   joining the frames gives one profile of the whole save. Threads found busy
-   in a later frame of the run are added (at most PROF_THREADS); the threads
-   already in it are sampled again in every later long frame. An open profile
-   is also logged at the stop. At 100 ms a 7200-frame run opened 13 profiles,
-   so PROF_MAX_FREEZES allows a few hours of play. */
+   frames have passed without another long one. A game that does a long job
+   in steps over several frames (a save, say) then gets one profile of the
+   whole job instead of a few samples per frame. Threads found busy in a
+   later long frame are added (at most PROF_THREADS). The threads already in
+   it are sampled again in every later long frame. An open profile is also
+   logged at the stop. */
 #define PROF_THREADS 6u
 #define PROF_SLOTS 8192u /* a power of two */
 #define PROF_DEPTH 6u    /* lr and 5 frames */
@@ -736,6 +729,98 @@ static uint32_t g_prof_period; /* sampling periods begun (one per long frame) */
 static uint32_t g_prof_seen[PROF_THREADS]; /* the period of the slot's last sample */
 static uint64_t g_prof_cpu0[PROF_THREADS], g_prof_tick0[PROF_THREADS];
 static uint64_t g_prof_cpu[PROF_THREADS], g_prof_wall[PROF_THREADS];
+
+/* Where the samples of a profile were, all its threads together, so that a
+   freeze says how much of it was waits and gate work and how much the
+   game's own: at an SVC (by number; blocked in the kernel, running in it, or
+   woken and not yet back on a core), in the call gate (a runtime pc with the
+   trampoline's return in its frame chain), elsewhere in the runtime (the
+   NVN recorder and the like, called by the game), in the SDK, in the game
+   (its modules and the profile's patch code), or elsewhere. The per-thread
+   lines alone cannot say how the rest of the time split. */
+enum { PCAT_SVC, PCAT_GATE, PCAT_RUNTIME, PCAT_SDK, PCAT_GAME, PCAT_OTHER, PCAT_N };
+static uint32_t g_prof_cat[PCAT_N];
+static uint32_t g_prof_svc_n[0x80];
+
+static void prof_cat(uint64_t pc, const uint64_t *ret, uint32_t nret)
+{
+    uint64_t tab = (uint64_t)(uintptr_t)o2n_svc_table;
+    if (pc >= tab && pc < tab + O2N_SVC_TABLE_BYTES) {
+        g_prof_cat[PCAT_SVC]++;
+        g_prof_svc_n[(pc - tab) / 8u]++;
+        return;
+    }
+    if (pc >= g_o2n_self_start && pc < g_o2n_self_end) {
+        uint64_t back = (uint64_t)(uintptr_t)o2n_svc_trampoline_ret;
+        for (uint32_t i = 0; i < nret; i++) {
+            if (ret[i] == back) {
+                g_prof_cat[PCAT_GATE]++;
+                return;
+            }
+        }
+        g_prof_cat[PCAT_RUNTIME]++;
+        return;
+    }
+    for (uint32_t k = 0; k < g_o2n_gate.module_count; k++) {
+        const O2nGateModule *m = &g_o2n_gate.modules[k];
+        if (pc >= m->start && pc < m->end) {
+            g_prof_cat[strncmp(m->name, "sdk", 3) == 0 ? PCAT_SDK : PCAT_GAME]++;
+            return;
+        }
+    }
+    for (uint32_t k = 0; k < g_o2n_gate.hidden_count; k++) {
+        const O2nGateModule *m = &g_o2n_gate.hidden[k];
+        if (pc >= m->start && pc < m->end) {
+            g_prof_cat[PCAT_GAME]++;
+            return;
+        }
+    }
+    g_prof_cat[(pc >= g_o2n_gate.cave_start && pc < g_o2n_gate.cave_end) ? PCAT_GAME
+                                                                          : PCAT_OTHER]++;
+}
+
+/* The line of where all samples of the profile were (g_prof_cat). */
+static void prof_cat_line(void)
+{
+    uint32_t all = 0;
+    for (uint32_t i = 0; i < PCAT_N; i++) {
+        all += g_prof_cat[i];
+    }
+    if (!all) {
+        return;
+    }
+    /* The four SVCs with the most samples. */
+    char svcs[160];
+    size_t len = 0;
+    svcs[0] = 0;
+    bool taken[0x80] = {false};
+    for (uint32_t shown = 0; shown < 4; shown++) {
+        uint32_t best = 0x80;
+        for (uint32_t n = 0; n < 0x80; n++) {
+            if (!taken[n] && g_prof_svc_n[n] &&
+                (best == 0x80 || g_prof_svc_n[n] > g_prof_svc_n[best])) {
+                best = n;
+            }
+        }
+        if (best == 0x80) {
+            break;
+        }
+        taken[best] = true;
+        len += (size_t)o2n_snprintf(svcs + len, sizeof(svcs) - len, "%s%s %u%%", len ? ", " : "",
+                                    o2n_gate_svc_name(best),
+                                    (unsigned)((uint64_t)g_prof_svc_n[best] * 100u / all));
+        if (len >= sizeof(svcs) - 1) {
+            break;
+        }
+    }
+#define PCT(i) (unsigned)((uint64_t)g_prof_cat[i] * 100u / all)
+    O2N_INFO("stall: freeze profile %u, all %u samples of its threads: at an SVC %u%% (%s), in "
+             "the call gate %u%%, elsewhere in the runtime %u%% (the NVN recorder and the like), "
+             "in the SDK %u%%, in the game %u%%, elsewhere %u%%",
+             g_prof_freezes, all, PCT(PCAT_SVC), svcs[0] ? svcs : "none", PCT(PCAT_GATE),
+             PCT(PCAT_RUNTIME), PCT(PCAT_SDK), PCT(PCAT_GAME), PCT(PCAT_OTHER));
+#undef PCT
+}
 
 static void prof_add(uint8_t t, uint8_t kind, uint64_t addr)
 {
@@ -852,6 +937,7 @@ static void prof_sample(uint32_t t)
         return;
     }
     g_prof_samples[t]++;
+    prof_cat(pc, ret, nret);
     prof_add((uint8_t)t, 0, pc & ~63ull);
     prof_add((uint8_t)t, PROF_EXACT, pc);
     for (uint32_t i = 0; i < nret; i++) {
@@ -874,6 +960,8 @@ static void prof_start(uint32_t frame, uint64_t ms)
         memset(g_prof_samples, 0, sizeof(g_prof_samples));
         memset(g_prof_cpu, 0, sizeof(g_prof_cpu));
         memset(g_prof_wall, 0, sizeof(g_prof_wall));
+        memset(g_prof_cat, 0, sizeof(g_prof_cat));
+        memset(g_prof_svc_n, 0, sizeof(g_prof_svc_n));
         g_prof_nthreads = g_prof_lost = g_prof_failed = 0;
         g_prof_ticks = 0;
         g_prof_ms = 0;
@@ -950,6 +1038,7 @@ static void prof_report(uint32_t frame)
     uint64_t ms = g_prof_ms;
     /* Most counted first; the table is reused for the next freeze. */
     qsort(g_prof, PROF_SLOTS, sizeof(g_prof[0]), prof_cmp);
+    prof_cat_line();
     for (uint32_t t = 0; t < g_prof_nthreads; t++) {
         uint32_t total = g_prof_samples[t];
         if (!total) {
@@ -1015,26 +1104,24 @@ static void prof_tick(void)
    of the pc, its 64-byte block, the exact pc, lr and frames), with a
    profile of each every PLAY_FRAMES presented frames. A sample at an SVC
    instruction (a wait or another kernel call) counts by SVC number and,
-   apart from the others, by its lr and first two frames (which wait or
-   call it was: one run had the service thread at SVC 0x18 in
-   half of its samples and at 0x21, IPC, in 8%).
-   For where the frame time goes when no core is full: one title's run
-   had the service thread 14.5 ms a frame in its submit work
-   and the GPU waiting 2.9 ms a frame for the replay, and no log line said
-   which code that was. The other busy game threads are for a game whose
-   cores are all full (three cores 86-93% busy, game
-   threads 112 ms of CPU a frame): their samples away from an SVC are also
-   counted by module, which tells the runtime's share (o2n: graphics calls,
-   memory faults, SVC handling) from the game's. Not while a freeze profile
-   samples. The addresses are module offsets (o2n+: the runtime, whose ELF
-   names them). */
+   apart from the others, by its lr and first five frames: which wait or
+   call it was, and who made it. The frames past the second are needed to
+   tell, say, the service thread's waits for the game's fences from those
+   for a screen image.
+   This shows where the frame time goes when no core is full. The other busy
+   game threads are for a game whose cores are all full: their samples away
+   from an SVC are also counted by module, which tells the runtime's share
+   (o2n: graphics calls, memory faults, SVC handling) from the game's. Not
+   while a freeze profile samples. The addresses are module offsets (o2n+:
+   the runtime, whose ELF names them). */
 #define PLAY_BUSY 4u                  /* other game threads, busiest first */
 #define PLAY_THREADS (2u + PLAY_BUSY) /* 0: service, 1: presenting, 2..: busy */
-#define PLAY_SLOTS 8192u              /* a power of two */
+#define PLAY_SLOTS 16384u             /* a power of two */
 #define PLAY_MODS 6u                  /* modules counted by name per thread */
 #define PLAY_FRAMES 600u
 #define PLAY_REGION (PROF_EXACT + 1u)
-#define PLAY_SVC_RET (PLAY_REGION + 1u) /* + depth: lr, frame 1, frame 2 of SVC samples */
+#define PLAY_SVC_RET (PLAY_REGION + 1u) /* + depth: lr and 5 frames of SVC samples */
+_Static_assert(PLAY_SVC_RET + PROF_DEPTH <= 32u, "play_add keeps 5 bits of the kind");
 #define PLAY_SVCS 0x80u
 static ProfSlot g_play[PLAY_SLOTS];
 static uint32_t g_play_samples[PLAY_THREADS], g_play_at_svc[PLAY_THREADS];
@@ -1138,7 +1225,7 @@ static void play_sample(uint8_t t, Handle h)
         uint32_t n = (word >> 5) & 0xFFFF;
         g_play_at_svc[t]++;
         g_play_svc[t][n < PLAY_SVCS ? n : 0]++;
-        for (uint32_t i = 0; i < nret && i < 3; i++) {
+        for (uint32_t i = 0; i < nret; i++) {
             if (ret[i]) {
                 play_add(t, (uint8_t)(PLAY_SVC_RET + i), ret[i]);
             }
@@ -1297,6 +1384,9 @@ static void play_report(uint32_t from, uint32_t to)
         prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET, 0, 8, total, "at an SVC, lr");
         prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET + 1, 0, 8, total, "at an SVC, frame 1");
         prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET + 2, 0, 8, total, "at an SVC, frame 2");
+        prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET + 3, 0, 8, total, "at an SVC, frame 3");
+        prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET + 4, 0, 8, total, "at an SVC, frame 4");
+        prof_line(g_play, PLAY_SLOTS, tt, PLAY_SVC_RET + 5, 0, 8, total, "at an SVC, frame 5");
     }
     play_file(from, to);
     o2n_logfile_pump();
@@ -1409,8 +1499,273 @@ static void play_tick(uint32_t f)
     o2n_pause_unlock();
 }
 
+/* --- starvation relief ------------------------------------------------------- */
+
+/* The console runs the threads a game pins to cores 3 and up beside the ones
+   on cores 0 to 2. Here they share a core, and Horizon runs the highest
+   priority on a core and never time-slices (gfx.c boost_caller). A game
+   thread that spins for a lock then keeps its core from the thread the lock
+   waits for. For example, workers spin for a heap's spinlock, its holder
+   waits for a mutex, and the thread the kernel handed that mutex to never
+   runs, below a spinner on its core (a core of its own on the console).
+   So while no frame comes, the game threads that ran
+   nearly all of the time since the last look are paused together for
+   RELIEF_PAUSE_NS, and every other thread gets its core. A thread that
+   computes for long loses a tenth of its time at first, up to a third when
+   the frame lasts, and only in a frame of RELIEF_FROM_MS or more.
+   The first look (it notes the CPU times) comes RELIEF_EVERY_NS before
+   RELIEF_FROM_MS, so a stall gets its first pause at RELIEF_FROM_MS (up to
+   RELIEF_EVERY_NS later: the relief's thread sees a frame's start within
+   that). The pause doubles every RELIEF_GROW_AFTER pauses, so a chain of
+   waiting threads gets more of each pause sooner. */
+#define RELIEF_FROM_MS 80u
+#define RELIEF_EVERY_NS 20000000ull
+#define RELIEF_FIRST_LOOK_MS (RELIEF_FROM_MS - (unsigned)(RELIEF_EVERY_NS / 1000000ull))
+#define RELIEF_PAUSE_NS 2000000ll
+#define RELIEF_PAUSE_MAX_NS 10000000ll
+#define RELIEF_GROW_AFTER 3u /* pauses in a frame before the pause doubles */
+#define RELIEF_LINES 8u
+
+static uint32_t g_rl_handle[O2N_GATE_MAX_THREADS];
+static u64 g_rl_cpu[O2N_GATE_MAX_THREADS];
+static uint32_t g_rl_n, g_rl_lines, g_rl_run;
+static u64 g_rl_at; /* the end of the last look in this frame; 0: none yet */
+static bool g_rl_told;
+static uint64_t g_rl_pauses, g_rl_frames;
+
+static u64 relief_cpu(uint32_t h)
+{
+    u64 cpu = 0;
+    return R_FAILED(svcGetInfo(&cpu, InfoType_ThreadTickCount, h, UINT64_MAX)) ? UINT64_MAX : cpu;
+}
+
+/* One look at the threads h[0..n): those that ran three quarters or more of
+   the time since the last look ended are paused for `pause_ns`, and the CPU
+   times for the next look are read after it. Returns how many; the first
+   look only notes the CPU times. */
+static uint32_t relief_look(const uint32_t *h, uint32_t n, s64 pause_ns)
+{
+    static uint32_t held[O2N_GATE_MAX_THREADS];
+    static u64 cpu[O2N_GATE_MAX_THREADS];
+    const u64 now = armGetSystemTick();
+    const u64 span = g_rl_at ? now - g_rl_at : 0;
+    uint32_t holds = 0, paused = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        cpu[i] = relief_cpu(h[i]);
+        uint32_t k = i < g_rl_n && g_rl_handle[i] == h[i] ? i : 0;
+        while (k < g_rl_n && g_rl_handle[k] != h[i]) {
+            k++;
+        }
+        if (span && cpu[i] != UINT64_MAX && k < g_rl_n && g_rl_cpu[k] != UINT64_MAX &&
+            (cpu[i] - g_rl_cpu[k]) * 4 >= span * 3) {
+            held[holds++] = h[i];
+        }
+    }
+    if (holds) {
+        o2n_pause_lock(); /* not while a memory reclaim has the game paused */
+        for (uint32_t i = 0; i < holds; i++) {
+            if (R_FAILED(svcSetThreadActivity(held[i], ThreadActivity_Paused))) {
+                held[i] = 0;
+            } else {
+                paused++;
+            }
+        }
+        svcSleepThread(pause_ns);
+        for (uint32_t i = 0; i < holds; i++) {
+            if (held[i]) {
+                svcSetThreadActivity(held[i], ThreadActivity_Runnable);
+            }
+        }
+        o2n_pause_unlock();
+        /* The threads that ran in the pause are not the ones that keep a
+           core: the next look counts from here. */
+        for (uint32_t i = 0; i < n; i++) {
+            cpu[i] = relief_cpu(h[i]);
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        g_rl_handle[i] = h[i];
+        g_rl_cpu[i] = cpu[i];
+    }
+    g_rl_n = n;
+    g_rl_at = holds ? armGetSystemTick() : now;
+    return paused;
+}
+
+/* The relief's thread, `ms` into a frame of RELIEF_FIRST_LOOK_MS or more: the
+   first look of a frame only notes the CPU times, so the first pause comes
+   RELIEF_EVERY_NS later, at RELIEF_FROM_MS or more. */
+static void relief_tick(uint64_t ms)
+{
+    if (g_rl_at && armTicksToNs(armGetSystemTick() - g_rl_at) < RELIEF_EVERY_NS) {
+        return;
+    }
+    /* The pause doubles every RELIEF_GROW_AFTER pauses of a frame: a thread
+       between the paused one and the waiting one in priority takes its share
+       of each pause first. */
+    const uint32_t grow = g_rl_run / RELIEF_GROW_AFTER;
+    s64 pause = grow < 3 ? RELIEF_PAUSE_NS << grow : RELIEF_PAUSE_MAX_NS;
+    if (pause > RELIEF_PAUSE_MAX_NS) {
+        pause = RELIEF_PAUSE_MAX_NS;
+    }
+    uint32_t handles[O2N_GATE_MAX_THREADS];
+    uint32_t paused = relief_look(handles, o2n_gate_threads(handles, O2N_GATE_MAX_THREADS), pause);
+    if (!paused) {
+        return;
+    }
+    g_rl_run++;
+    g_rl_pauses++;
+    if (g_rl_told) {
+        return;
+    }
+    g_rl_told = true;
+    g_rl_frames++;
+    if (g_rl_lines < RELIEF_LINES) {
+        g_rl_lines++;
+        O2N_INFO("stall: no frame for %lu ms and %u game thread(s) kept their cores: paused for "
+                 "%u ms after every %u from here on (up to %u ms while it lasts), so that the "
+                 "threads below them run (frame %lu of the run that needed it)",
+                 (unsigned long)ms, paused, (unsigned)(RELIEF_PAUSE_NS / 1000000),
+                 (unsigned)(RELIEF_EVERY_NS / 1000000), (unsigned)(RELIEF_PAUSE_MAX_NS / 1000000),
+                 (unsigned long)g_rl_frames);
+    }
+}
+
+/* The relief runs on a thread of its own, above the supervisor: the
+   supervisor's rounds can take seconds (a light memory reclaim pass pauses
+   the game 1.5 ms every 45 ms, many times over; a stall report writes
+   thousands of lines), and the relief must not wait for them. The thread
+   wakes every RELIEF_EVERY_NS, notes when a new frame came, and from
+   RELIEF_FIRST_LOOK_MS without one looks at the game's threads. */
+static Thread g_rl_thread;
+
+static void relief_main(void *arg)
+{
+    (void)arg;
+    uint32_t seen = 0;
+    u64 since = 0;
+    bool have = false;
+    while (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) == O2N_STOP_NONE) {
+        svcSleepThread((s64)RELIEF_EVERY_NS);
+        if (!__atomic_load_n(&g_armed, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        uint32_t f = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+        u64 now = armGetSystemTick();
+        if (!have || f != seen || f == g_base_frames) {
+            have = true;
+            seen = f;
+            since = now;
+            g_rl_at = 0;
+            g_rl_run = 0;
+            g_rl_told = false;
+            continue;
+        }
+        uint64_t ms = armTicksToNs(now - since) / 1000000ull;
+        if (ms >= RELIEF_FIRST_LOOK_MS) {
+            relief_tick(ms);
+        }
+    }
+}
+
+void o2n_stall_relief_start(int prio)
+{
+    Result rc = threadCreate(&g_rl_thread, relief_main, NULL, NULL, 0x4000, prio, -2);
+    if (R_FAILED(rc)) { /* outside the title's priority range: the supervisor's */
+        prio += 2;
+        rc = threadCreate(&g_rl_thread, relief_main, NULL, NULL, 0x4000, prio, -2);
+    }
+    if (R_SUCCEEDED(rc)) {
+        svcSetThreadCoreMask(g_rl_thread.handle, -3, 0x7); /* any core */
+        rc = threadStart(&g_rl_thread);
+        o2n_gate_note_own_thread("relief", g_rl_thread.handle);
+    }
+    if (R_FAILED(rc)) {
+        O2N_ERR("stall: the starvation relief's thread did not start (0x%x); no relief", rc);
+        return;
+    }
+    O2N_INFO("stall: starvation relief on its own thread at priority %d, cores 0x7", prio);
+}
+
+static uint32_t g_rl_flag;
+
+static void relief_test_spin(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&g_rl_flag, __ATOMIC_ACQUIRE)) {
+    }
+}
+
+static void relief_test_set(void *arg)
+{
+    (void)arg;
+    __atomic_store_n(&g_rl_flag, 1, __ATOMIC_RELEASE);
+}
+
+void o2n_stall_relief_self_test(void)
+{
+    /* A thread spins on core 2 for a flag that a thread one priority step
+       below it, on the same core, sets. Both are below this thread, which
+       ends the test after a second if the flag is not set. */
+    Thread spin, set;
+    s32 prio = 0;
+    __atomic_store_n(&g_rl_flag, 0, __ATOMIC_RELEASE);
+    if (R_FAILED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE)) || prio + 2 > 59 ||
+        R_FAILED(threadCreate(&spin, relief_test_spin, NULL, NULL, 0x4000, prio + 1, 2))) {
+        return;
+    }
+    if (R_FAILED(threadCreate(&set, relief_test_set, NULL, NULL, 0x4000, prio + 2, 2))) {
+        threadClose(&spin);
+        return;
+    }
+    threadStart(&spin);
+    svcSleepThread(1000000);
+    threadStart(&set);
+    svcSleepThread(10000000);
+    const bool waited = !__atomic_load_n(&g_rl_flag, __ATOMIC_ACQUIRE);
+    const u64 t0 = armGetSystemTick();
+    uint32_t looks = 0, paused = 0;
+    g_rl_at = 0;
+    g_rl_n = 0;
+    while (!__atomic_load_n(&g_rl_flag, __ATOMIC_ACQUIRE) && looks < 50) {
+        paused += relief_look(&spin.handle, 1, RELIEF_PAUSE_NS);
+        looks++;
+        if (!__atomic_load_n(&g_rl_flag, __ATOMIC_ACQUIRE)) {
+            svcSleepThread((s64)RELIEF_EVERY_NS);
+        }
+    }
+    const bool ran = __atomic_load_n(&g_rl_flag, __ATOMIC_ACQUIRE);
+    const unsigned long ms = (unsigned long)(armTicksToNs(armGetSystemTick() - t0) / 1000000ull);
+    __atomic_store_n(&g_rl_flag, 1, __ATOMIC_RELEASE);
+    threadWaitForExit(&spin);
+    threadWaitForExit(&set);
+    threadClose(&spin);
+    threadClose(&set);
+    g_rl_at = 0;
+    g_rl_n = 0;
+    if (ran && paused && waited) {
+        O2N_INFO("self-test: starvation relief: a thread below a spinning one on its core did "
+                 "not run in 10 ms, and ran %lu ms after the looks began (%u looks, %u pauses)",
+                 ms, looks, paused);
+    } else {
+        O2N_ERR("self-test: starvation relief: %s (%u looks, %u pauses, %lu ms)",
+                !waited ? "the thread below the spinning one ran without it"
+                        : ran ? "the thread ran with no pause" : "the thread did not run",
+                looks, paused, ms);
+    }
+}
+
+uint64_t o2n_stall_relief_pauses(void)
+{
+    return __atomic_load_n(&g_rl_pauses, __ATOMIC_RELAXED);
+}
+
 void o2n_stall_final(void)
 {
+    if (g_rl_pauses) {
+        O2N_INFO("stall: starvation relief paused game threads %lu time(s) in %lu frame(s)",
+                 (unsigned long)g_rl_pauses, (unsigned long)g_rl_frames);
+    }
     if (g_prof_open) {
         if (g_prof_on) {
             prof_stop(__atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED));
@@ -1423,8 +1778,10 @@ void o2n_stall_final(void)
 uint64_t o2n_stall_wait_ns(void)
 {
     bool play = g_armed && g_o2n_gfx.diagnostics;
-    return (g_prof_on && g_prof_ticks < PROF_MAX_SAMPLES) || play ? PROF_EVERY_NS
-                                                                   : 100000000ull;
+    if ((g_prof_on && g_prof_ticks < PROF_MAX_SAMPLES) || play) {
+        return PROF_EVERY_NS;
+    }
+    return 100000000ull; /* the relief has a thread of its own */
 }
 
 void o2n_stall_gap_tick(void)
@@ -1503,9 +1860,7 @@ void o2n_stall_tick(void)
         }
         uint64_t since = armTicksToNs(now - g_first_frame);
         /* Samples only with the diagnostics setting: they pause every game
-           thread and write memory dumps. One of the four samples in two
-           hardware runs came right after a frame of 1.3 s; that the sample
-           caused it is unverified. */
+           thread and write memory dumps. */
         if (g_o2n_gfx.diagnostics && g_samples < STALL_SAMPLES &&
             since >= k_sample_ns[g_samples] && g_reports < STALL_MAX_REPORTS) {
             O2N_INFO("stall: sample %u, %lu s after the game's first frame: it presents (%u "

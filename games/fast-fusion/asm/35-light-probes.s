@@ -14,8 +14,7 @@
 // full-size albedo, normals and depth. The race draws the probes at full
 // size in two passes split by the stencil (water pixels get one extra term,
 // +0x70 into the uniform block's +0x128) with the variant USE_SPEC,
-// USE_VISIBILITY (pixel shader 88669d6cc1b80e20, 560 instructions; draw
-// dump P6131).
+// USE_VISIBILITY (pixel shader 88669d6cc1b80e20, 560 instructions).
 //
 // Half caps the scale at 0.5 at the renderer's start: the probes' pass
 // (UPSCALE,USE_SPEC,USE_VISIBILITY: fa3b55028964022f, 528 instructions)
@@ -27,16 +26,14 @@
 // without the water split (main+0x334f4: as for an effect without a water
 // stencil) and the scaled pass draws once, without the water term: water
 // gets the probes' light of any other surface. The race binds colour
-// targets smaller than their depth target already (run 19 log: colour
-// 640x360 with depth 1280x720), and deko3d sets the screen scissor to the
-// smallest bound target.
+// targets smaller than their depth target already (colour 640x360 with
+// depth 1280x720), and deko3d sets the screen scissor to the smallest
+// bound target.
 //
 // The shader file (/shaders/deferred_lightprobe.shdr) has every variant
 // these paths ask for (UPSCALE with and without USE_SPEC, SINGLE_DITHER and
 // USE_VISIBILITY; UPSCALE_APPLY with and without USE_SPEC); the shader
 // pack builds them all.
-//
-// Unverified on the console. The wording is provisional.
 
 //! base = 0x300
 //! option = gi:game off Indirect lighting: Game's choice

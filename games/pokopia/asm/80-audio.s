@@ -2,11 +2,6 @@
 // on its audio thread for every voice (rain and water play many). Source of
 // patches/80-audio.ini: run scripts/o2n_cave.py on this file after a change.
 //
-// On one route (two boots), the filters took 12% of the
-// audio thread's time (the game's code: 31% in another run). Skipping them
-// altogether saved 1.5 ms of CPU a frame and changed no frame time, so that
-// test choice is gone.
-//
 // The game's filter object: coefficients c0..c4 at +0x08..+0x18, the number
 // of channel states n at +0x1c, from +0x24 the input history (x1, x2) of each
 // channel, then the output history (y1, y2) of each. Per sample:

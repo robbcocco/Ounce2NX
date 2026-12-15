@@ -91,6 +91,24 @@ class SettingsTab : public brls::Box
                                  });
         c->addView(formRow("Rebuilds", rebuilds));
         p.column->addView(c);
+
+        // Games whose profile is still being made: hidden from the Games
+        // list unless asked for.
+        auto g = heading("Games");
+        g->setMarginTop(gap::xl);
+        g->setMarginBottom(gap::m);
+        p.column->addView(g);
+        auto gp = panel();
+        experimental = new Segmented({ "Hidden", "Shown" }, settings().experimental == "off" ? 0 : 1,
+                                     [](int i) {
+                                         settings().experimental = i == 1 ? "on" : "off";
+                                         saveSettings();
+                                         gamesChanged();
+                                     });
+        auto er = formRow("Experimental", experimental);
+        er->setMarginTop(0);
+        gp->addView(er);
+        p.column->addView(gp);
     }
 
   private:
@@ -98,6 +116,7 @@ class SettingsTab : public brls::Box
     TextField* memory;
     Segmented* bestOfTwo;
     Segmented* rebuilds;
+    Segmented* experimental;
 
     // A row with a number field (empty: the default the placeholder shows),
     // an optional unit, and beside them what a refused value should be.

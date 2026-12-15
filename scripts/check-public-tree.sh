@@ -65,7 +65,12 @@ patterns=(
     '/Us''ers/'
 )
 title_patterns=()
-DENY="$ROOT/private/denylist.txt"
+# private/ is git-ignored, so it exists only in the main checkout; a git
+# worktree shares the main checkout's .git, which leads to it.
+MAIN="$ROOT"
+common="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+[ -n "$common" ] && MAIN="$(dirname "$common")"
+DENY="$MAIN/private/denylist.txt"
 if [ -f "$DENY" ]; then
     while IFS= read -r line; do
         [ -z "$line" ] && continue

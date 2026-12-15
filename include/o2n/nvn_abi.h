@@ -10,7 +10,7 @@
  * Object sizes: the game allocates each object with the size from its own
  * SDK's headers, and that size is not known for every type. A record must
  * fit, or it overwrites the game's next object. The bounds asserted below
- * are sizes of records that ran this title's SDK in place, not the sizes in
+ * are sizes measured against a game's SDK running in place, not the sizes in
  * the NVN headers (some objects shrank in newer SDKs). Keep every record
  * within them; host data that does not fit goes in a side table, keyed by a
  * slot number in the record (the game may copy objects by value, so the
@@ -131,8 +131,7 @@ typedef struct {
    NvnShaderData, then a pointer (NULL allowed) to 24 bytes of per-stage
    data the Switch 2 driver copies into the program's state for that stage
    (meaning unknown). Read from the Switch 2 driver, which splits the array
-   into NvnShaderData pairs and these pointers, and from one title's call
-   (24-byte stride). */
+   into NvnShaderData pairs and these pointers (a 24-byte stride). */
 typedef struct {
     NvnShaderData sd;
     const uint64_t *ext;
@@ -145,7 +144,7 @@ typedef struct {
 
 /* --- records kept in the game's objects -------------------------------------- */
 
-/* NVNdeviceBuilder: 4 bytes ran this title. */
+/* NVNdeviceBuilder: 4 bytes, as measured against a game's SDK. */
 typedef struct {
     uint32_t flags;
 } NvnDevBuilder;
@@ -203,8 +202,8 @@ _Static_assert(sizeof(NvnPool) <= 40, "NVNmemoryPool");
 
 /* NVNmappingRequest (nvnMemoryPoolMapVirtual): pages [poff, poff + size) of
    a physical pool mapped at voff of a virtual pool; a NULL physical pool
-   unmaps [voff, voff + size). 0x28 bytes in NVN 1 and 2 alike (one title's
-   own requests: pool, two offsets, size, class at +0x20). */
+   unmaps [voff, voff + size). 0x28 bytes in NVN 1 and 2 alike: pool, two
+   offsets, size, class at +0x20. */
 typedef struct {
     const NvnPool *phys;
     int64_t poff;
@@ -295,8 +294,8 @@ typedef struct {
 } NvnTex;
 _Static_assert(sizeof(NvnTex) <= 0x80, "NVNtexture");
 
-/* NVNtextureView: 16 bytes in newer SDKs (a game kept one in a 16-byte stack
-   slot). */
+/* NVNtextureView: 16 bytes in newer SDKs (a game keeps one in a 16-byte
+   stack slot). */
 #define NVN_VIEW_LEVELS 0x01u
 #define NVN_VIEW_LAYERS 0x02u
 #define NVN_VIEW_FORMAT 0x04u
@@ -419,9 +418,12 @@ typedef struct {
 typedef struct {
     uint32_t words[2];
 } NvnDepthStencilState; /* DkDepthStencilState */
+/* The Switch 2 driver's layout (src/common/nvn_state.c): bits 0-1 cull
+   face, 2 front face, 3-4 polygon mode (3 = fill rectangle), 15-18 polygon
+   offset enables; the other bits are not read. */
 typedef struct {
     uint32_t words[1];
-} NvnPolygonState; /* DkRasterizerState */
+} NvnPolygonState;
 /* coverage_to_color: bit 7 enable, bits 0-2 the output. flags: the
    NVN_MS_* bits. */
 #define NVN_MS_COV2COLOR_ON 0x80u

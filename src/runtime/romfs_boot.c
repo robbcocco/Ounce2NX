@@ -338,6 +338,161 @@ static bool open_parts(FsFileSystem *sd, const char *path, const Walk *w, uint32
     return true;
 }
 
+/* Whether rel, or a folder above it, is left out by romfs_hide (a packed
+   RomFS's index lists only files and empty folders); logs a hide path the
+   first time it matches. */
+static bool pack_hidden(Walk *w, const char *rel)
+{
+    for (uint32_t i = 0; i < w->nhide; i++) {
+        size_t n = strlen(w->hide[i]);
+        if (strncmp(rel, w->hide[i], n) == 0 && (rel[n] == 0 || rel[n] == '/')) {
+            if (!w->hit[i]) {
+                w->hit[i] = true;
+                O2N_INFO("romfs: left out %s%s (game.ini romfs_hide); the game finds it missing",
+                         w->hide[i], rel[n] ? "/ and everything under it" : "");
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A packed RomFS's index (o2n/romfs.h) into w: its files and empty folders,
+   each file's offset in the data into *bases, the data parts into ix. */
+static bool pack_read(const char *index, Walk *w, uint64_t **bases, O2nRomfsPackIndex *ix)
+{
+    FILE *f = fopen(index, "rb");
+    if (f) {
+        setvbuf(f, NULL, _IONBF, 0); /* one read, not one per KiB (newlib's 1 KiB buffer) */
+    }
+    struct stat st;
+    size_t len = f && fstat(fileno(f), &st) == 0 && st.st_size > 0 ? (size_t)st.st_size : 0;
+    uint8_t *d = len ? (uint8_t *)malloc(len) : NULL;
+    bool ok = d && fread(d, 1, len, f) == len;
+    if (f) {
+        fclose(f);
+    }
+    char err[160] = "";
+    if (!ok) {
+        O2N_ERR("romfs: cannot read %s; not served", index);
+        free(d);
+        return false;
+    }
+    if (o2n_romfs_pack_open(d, len, ix, err, sizeof(err)) != 0) {
+        O2N_ERR("romfs: %s: %s; not served", index, err);
+        free(d);
+        return false;
+    }
+    uint32_t cap = ix->count ? ix->count : 1;
+    w->e = (O2nRomfsEntry *)calloc(cap, sizeof(O2nRomfsEntry));
+    w->nparts = (uint8_t *)calloc(cap, 1);
+    *bases = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    if (!w->e || !w->nparts || !*bases) {
+        O2N_ERR("romfs: out of memory for %u entries; not served", ix->count);
+        free(d);
+        return false;
+    }
+    O2nRomfsPackItem it;
+    int r;
+    while ((r = o2n_romfs_pack_next(d, len, ix, &it, err, sizeof(err))) == 1) {
+        char *path = (char *)malloc(it.path_len + 1);
+        if (!path) {
+            snprintf(err, sizeof(err), "out of memory");
+            r = -1;
+            break;
+        }
+        memcpy(path, it.path, it.path_len);
+        path[it.path_len] = 0;
+        if (pack_hidden(w, path)) {
+            free(path);
+            continue;
+        }
+        w->e[w->n].path = path;
+        w->e[w->n].size = it.size;
+        w->e[w->n].dir = it.dir;
+        (*bases)[w->n++] = it.offset;
+    }
+    free(d);
+    if (r != 0) {
+        O2N_ERR("romfs: %s: %s; not served", index, err);
+        return false;
+    }
+    return true;
+}
+
+/* Opens the data parts of the packed RomFS in folder pack (card path) and
+   points every file's handle at them, at its offset in the data. */
+static bool pack_open(FsFileSystem *sd, const char *pack, const O2nRomfsPackIndex *ix,
+                      const Walk *w, const uint64_t *bases, uint32_t *opened)
+{
+    for (uint32_t k = 0; k < ix->parts; k++) {
+        char pp[FS_MAX_PATH];
+        int pl = snprintf(pp, sizeof(pp), "%s/%u", pack, k);
+        FsFile *f = &g_part_files[k];
+        s64 size = 0;
+        Result rc = pl > 0 && (size_t)pl < sizeof(pp) ? fsFsOpenFile(sd, pp, FsOpenMode_Read, f)
+                                                      : MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        if (R_SUCCEEDED(rc)) {
+            ++*opened;
+            rc = fsFileGetSize(f, &size);
+        }
+        if (R_FAILED(rc) || (uint64_t)size != ix->sizes[k]) {
+            O2N_ERR("romfs: data part %s: 0x%x, 0x%lx bytes, the index says 0x%lx; not served", pp,
+                    rc, (unsigned long)size, (unsigned long)ix->sizes[k]);
+            return false;
+        }
+        g_part_handles[k].session = f->s.session;
+        g_part_handles[k].object = f->s.object_id;
+        g_part_sizes[k] = ix->sizes[k];
+    }
+    for (uint32_t i = 0; i < w->n; i++) {
+        if (w->e[i].dir) {
+            continue;
+        }
+        g_handles[i].session = g_part_handles[0].session;
+        g_handles[i].object = g_part_handles[0].object;
+        g_handles[i].nparts = ix->parts;
+        g_handles[i].parts = g_part_handles;
+        g_handles[i].part_sizes = g_part_sizes;
+        g_handles[i].base = bases[i];
+    }
+    return true;
+}
+
+/* The packed read path against stdio, on the first file whose first
+   CHECK_BYTES lie in one data part (pack: the folder, "sdmc:/..."). */
+static bool pack_check(const char *pack, const Walk *w, const uint64_t *bases,
+                       const O2nRomfsPackIndex *ix)
+{
+    for (uint32_t i = 0; i < w->n; i++) {
+        uint32_t k;
+        uint64_t in, left;
+        if (w->e[i].dir || w->e[i].size < CHECK_BYTES ||
+            !o2n_romfs_part_at(ix->sizes, ix->parts, bases[i], &k, &in, &left) ||
+            left < CHECK_BYTES) {
+            continue;
+        }
+        uint8_t *raw = (uint8_t *)malloc(CHECK_BYTES), want[CHECK_BYTES];
+        char full[O2N_PATH_MAX + 16];
+        snprintf(full, sizeof(full), "%s/%u", pack, k);
+        FILE *f = fopen(full, "rb");
+        bool have = f && fseek(f, (long)in, SEEK_SET) == 0 && fread(want, 1, CHECK_BYTES, f) == CHECK_BYTES;
+        if (f) {
+            fclose(f);
+        }
+        o2n_romfs_io_set(&g_img, g_handles, g_names, NULL);
+        uint32_t rc = raw ? o2n_romfs_io_read_file(i, 0, (uint64_t)(uintptr_t)raw, CHECK_BYTES) : 1;
+        bool same = have && rc == 0 && memcmp(raw, want, CHECK_BYTES) == 0;
+        O2N_INFO("romfs: packed read check on %s (part %u at 0x%lx): result 0x%x, %s",
+                 w->e[i].path, k, (unsigned long)in, rc,
+                 same ? "same as stdio" : "DIFFERENT from stdio");
+        free(raw);
+        return same;
+    }
+    O2N_INFO("romfs: no file of %u bytes to check the packed read path with", CHECK_BYTES);
+    return true;
+}
+
 bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
 {
     if (!dir || !dir[0]) {
@@ -351,36 +506,56 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
     }
     u64 t0 = armGetSystemTick();
     Walk w = {0};
-    w.e = (O2nRomfsEntry *)calloc(ROMFS_MAX_ENTRIES, sizeof(O2nRomfsEntry));
-    w.nparts = (uint8_t *)calloc(ROMFS_MAX_ENTRIES, 1);
     w.hide = hide;
     w.nhide = nhide < O2N_ROMFS_HIDE_MAX ? nhide : O2N_ROMFS_HIDE_MAX;
-    if (!w.e || !w.nparts) {
-        O2N_ERR("romfs: out of memory; not served");
-        return false;
-    }
+    /* A packed RomFS beside the folder's name is served in its place. */
+    char pack[O2N_PATH_MAX], index[O2N_PATH_MAX + 16];
+    snprintf(pack, sizeof(pack), "%s%s", dir, O2N_ROMFS_PACK_SUFFIX);
+    snprintf(index, sizeof(index), "%s/%s", pack, O2N_ROMFS_PACK_INDEX);
+    struct stat ist;
+    bool packed = stat(index, &ist) == 0;
+    uint64_t *bases = NULL;
+    O2nRomfsPackIndex ix = {0};
     char err[160] = "";
-    if (!walk(&w, dir, "")) {
-        if (w.full) {
-            O2N_ERR("romfs: more than %u files and folders; not served", ROMFS_MAX_ENTRIES);
+    if (packed) {
+        if (!pack_read(index, &w, &bases, &ix)) {
+            free(bases);
+            free_walk(&w);
+            return false;
         }
-        free_walk(&w);
-        return false;
+    } else {
+        w.e = (O2nRomfsEntry *)calloc(ROMFS_MAX_ENTRIES, sizeof(O2nRomfsEntry));
+        w.nparts = (uint8_t *)calloc(ROMFS_MAX_ENTRIES, 1);
+        if (!w.e || !w.nparts) {
+            O2N_ERR("romfs: out of memory; not served");
+            free_walk(&w);
+            return false;
+        }
+        if (!walk(&w, dir, "")) {
+            if (w.full) {
+                O2N_ERR("romfs: more than %u files and folders; not served (a packed RomFS has "
+                        "no such limit: scripts/sdftp.py push-romfs --pack)",
+                        ROMFS_MAX_ENTRIES);
+            }
+            free_walk(&w);
+            return false;
+        }
     }
     for (uint32_t i = 0; i < w.nhide; i++) {
         if (!w.hit[i]) {
-            O2N_ERR("romfs: romfs_hide %s matches nothing in %s", w.hide[i], dir);
+            O2N_ERR("romfs: romfs_hide %s matches nothing in %s", w.hide[i], packed ? pack : dir);
         }
     }
     if (o2n_romfs_build(w.e, w.n, &g_img, err, sizeof(err)) != 0) {
         O2N_ERR("romfs: %s; not served", err);
+        free(bases);
         free_walk(&w);
         return false;
     }
     FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
     g_handles = (O2nRomfsHandle *)calloc(w.n ? w.n : 1, sizeof(O2nRomfsHandle));
-    g_files = (FsFile *)calloc(w.n ? w.n : 1, sizeof(FsFile));
-    uint32_t np = w.parts ? w.parts : 1, parts_open = 0;
+    g_files = (FsFile *)calloc(w.n && !packed ? w.n : 1, sizeof(FsFile));
+    uint32_t np = packed ? ix.parts : w.parts ? w.parts : 1, parts_open = 0;
     g_part_files = (FsFile *)calloc(np, sizeof(FsFile));
     g_part_handles = (O2nRomfsHandle *)calloc(np, sizeof(O2nRomfsHandle));
     g_part_sizes = (uint64_t *)calloc(np, sizeof(uint64_t));
@@ -388,7 +563,7 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
        opened when first read, as objects of the SD card's domain session,
        by their path in the folder (the read log's names). */
     uint32_t want = 0;
-    for (uint32_t i = 0; i < w.n; i++) {
+    for (uint32_t i = 0; !packed && i < w.n; i++) {
         want += w.e[i].dir ? 0 : w.nparts[i] ? w.nparts[i] : 1;
     }
     bool lazy = want > O2N_ROMFS_OPEN_AT_BOOT;
@@ -425,7 +600,11 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
         O2N_ERR("romfs: %s; not served", sd ? "out of memory" : "no SD card file system");
     }
     uint32_t opened = 0, later = 0;
-    for (uint32_t i = 0; ok && i < w.n; i++) {
+    if (ok && packed) {
+        ok = pack_open(sd, pack + strlen(dev), &ix, &w, bases, &parts_open);
+        opened = parts_open;
+    }
+    for (uint32_t i = 0; ok && !packed && i < w.n; i++) {
         if (w.e[i].dir) {
             continue;
         }
@@ -454,7 +633,7 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
                      g_files[i].s.session, g_files[i].s.own_handle, g_files[i].s.object_id);
         }
     }
-    if (ok && !self_check(dir, &w)) {
+    if (ok && !(packed ? pack_check(pack, &w, bases, &ix) : self_check(dir, &w))) {
         O2N_ERR("romfs: the raw read path does not match stdio; not served");
         ok = false;
     }
@@ -477,7 +656,7 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
         g_root = NULL;
         g_names = NULL;
         g_fstat = NULL;
-        for (uint32_t i = 0; g_files && i < w.n; i++) {
+        for (uint32_t i = 0; g_files && !packed && i < w.n; i++) {
             if (!w.e[i].dir && serviceIsActive(&g_files[i].s)) {
                 fsFileClose(&g_files[i]);
             }
@@ -496,9 +675,11 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
         g_part_handles = NULL;
         g_part_sizes = NULL;
         o2n_romfs_free(&g_img);
+        free(bases);
         free_walk(&w);
         return false;
     }
+    free(bases);
     /* The names take the walk's paths over. */
     for (uint32_t i = 0; g_names && i < w.n; i++) {
         w.e[i].path = NULL;
@@ -512,6 +693,9 @@ bool o2n_romfs_start(const char *dir, const char *const *hide, uint32_t nhide)
     if (later) {
         snprintf(more, sizeof(more), " (%u more opened at their first read, at most %u at once)",
                  later, O2N_ROMFS_LAZY_OPEN);
+    } else if (packed) {
+        snprintf(more, sizeof(more), " (the data parts of the packed RomFS in %s%s)", "romfs",
+                 O2N_ROMFS_PACK_SUFFIX);
     }
     O2N_INFO("romfs: %u files, %u directories, image 0x%lx bytes (metadata 0x%x at 0x%lx), "
              "%u files open%s, %lu ms; served for fsp-srv 200",
@@ -634,7 +818,7 @@ void o2n_romfs_overlay_start(const char *path)
         g_ovl = NULL;
         return;
     }
-    O2nRomfsHandle h = {g_ovl_file.s.session, g_ovl_file.s.object_id, 0, NULL, NULL};
+    O2nRomfsHandle h = {.session = g_ovl_file.s.session, .object = g_ovl_file.s.object_id};
     o2n_romfs_io_set_overlay(g_ovl, kept, &h);
     O2N_INFO("romfs: %s: %u of %d ranges over %u file(s) are served from it (0x%lx bytes of "
              "the files)",
