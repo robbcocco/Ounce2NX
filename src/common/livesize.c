@@ -56,7 +56,20 @@ bool o2n_live_note(O2nLiveSize *l, uint64_t ns, uint64_t budget_ns, uint64_t of,
         l->at = k;
         l->downs++;
     } else {
-        l->at--;
+        /* Up as far as the load says, at least one step: the largest size
+           whose pixels keep the figure at the aim (the GPU time taken to
+           follow the width squared, as down; it does not all follow, so the
+           guess is on the safe side). */
+        uint64_t w = l->rw - l->at * l->sw;
+        uint64_t aim = budget_ns * O2N_LIVE_AIM / 100u;
+        uint32_t k = l->at - 1;
+        for (; k > 0; k--) {
+            uint64_t wk = l->rw - (k - 1) * l->sw;
+            if (wk * wk * ns > aim * w * w) {
+                break;
+            }
+        }
+        l->at = k;
         l->ups++;
     }
     l->hold_to = hold;

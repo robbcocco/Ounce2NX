@@ -1036,6 +1036,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
             List<Operand> sources = [];
             Operand arrayIndex = null;
+            int arrayPos = -1;
             bool is1DTo2D = false;
 
             if (bindless)
@@ -1075,6 +1076,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 if (isArray)
                 {
+                    arrayPos = sources.Count;
                     sources.Add(arrayIndex);
                 }
 
@@ -1140,6 +1142,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 if (isArray)
                 {
+                    arrayPos = sources.Count;
                     sources.Add(arrayIndex);
                 }
 
@@ -1241,6 +1244,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     flags,
                     cbufSlot,
                     handle);
+
+                // Ounce2NX: layer 0 for a pitch-linear texture (one layer; IGpuAccessor.QueryTextureClampLayer).
+                // A size query does not do: the Switch 1 reports no layers for it, so layers - 1 clamps nothing.
+                if (arrayPos >= 0 && !bindless && cbufSlot == TextureOperation.DefaultCbufSlot &&
+                    context.TranslatorContext.GpuAccessor.QueryTextureClampLayer(handle))
+                {
+                    sources[arrayPos] = Const(0);
+                }
 
                 context.TextureSample(type, flags, setAndBinding, mask, results, sources.ToArray());
             }

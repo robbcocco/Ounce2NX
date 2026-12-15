@@ -242,6 +242,17 @@ namespace Ryujinx.Graphics.Shader.Translation
                 context.Store(StorageKind.Output, IoVariable.ViewportMask, null, Const(0), Const(-1));
             }
 
+            // Ounce2NX: a pass-through shader compiled as one (QueryHostGeometryShaderPassthroughPragma) writes the layer an emulated one
+            // writes with each vertex (EmitterContext.PrepareForReturn): 0 when it is relative to the viewport and the shader writes none.
+            // The GPU would otherwise forward the layer of the stage before, which may not write one.
+            if (stage == ShaderStage.Geometry && context.TranslatorContext.Definitions.GpPassthrough &&
+                !gpuAccessor.QueryHostSupportsGeometryShaderPassthrough() && gpuAccessor.QueryHostGeometryShaderPassthroughPragma() &&
+                !context.TranslatorContext.UsesRtLayer && context.TranslatorContext.Definitions.LayerViewportRelative &&
+                gpuAccessor.QueryHostSupportsViewportMask())
+            {
+                context.Store(StorageKind.Output, IoVariable.Layer, null, Const(0));
+            }
+
             UInt128 usedAttributes = context.TranslatorContext.AttributeUsage.NextInputAttributesComponents;
             while (usedAttributes != UInt128.Zero)
             {

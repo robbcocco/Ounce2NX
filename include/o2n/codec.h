@@ -9,6 +9,13 @@
  * the input is malformed or would overflow dst. */
 long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstcap);
 
+/* Encodes n (<= O2N_LZ4_MAX_IN) bytes as one raw LZ4 block of at most cap
+   bytes; tab is scratch of 1 << O2N_LZ4_HASH_LOG entries. Returns the size,
+   or 0 if the block does not fit in cap. */
+#define O2N_LZ4_MAX_IN 0x10000u /* 16-bit offsets and hash table positions */
+#define O2N_LZ4_HASH_LOG 12
+size_t o2n_lz4_compress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, uint16_t *tab);
+
 /* A SHA-256 state. On the console the streaming functions below run on the
    CPU's SHA-256 instructions through libnx's context, kept in `room`
    (codec.c); elsewhere they use the portable state. */

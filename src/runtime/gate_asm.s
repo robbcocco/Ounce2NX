@@ -29,6 +29,10 @@ o2n_svc_trampoline:
     mov  x0, sp
     mov  x1, x29            // the game's frame pointer, for backtraces
     bl   o2n_gate_dispatch
+    // The return address of every gate call (the stall report's freeze
+    // profile sorts samples with it in their frame chain as gate code).
+    .global o2n_svc_trampoline_ret
+o2n_svc_trampoline_ret:
     ldp  x30, x9, [sp, #0x90]
     msr  nzcv, x9
     ldp  x16, x18, [sp, #0x80]
@@ -68,7 +72,11 @@ o2n_svc_invoke:
     ret
 
     .balign 8
+    // 0x80 entries of 8 bytes (svc, b): a thread in the kernel for SVC n
+    // has its pc at entry n (the stall report reads n from it).
+    .global o2n_svc_table
 .Lsvc_table:
+o2n_svc_table:
     .set o2n_svc_n, 0
     .rept 0x80
     svc  #o2n_svc_n

@@ -4,7 +4,7 @@
  * The per-game shader pack: shaders translated offline to Maxwell code
  * (DKSH modules), looked up by the game shader's key. Written by
  * tools/host/o2n-shpack, read by the runtime (nvn_dk.c) from
- * <game folder>/shaders.pack. The pack is made from the user's own dump and
+ * <game folder>/shaders.pack. The pack is made from a dump of the game and
  * is game data: it is never committed.
  *
  * Layout, little endian:
@@ -19,13 +19,19 @@
  * uniform buffer pair names the hardware constant bank the shader reads:
  * banks O2N_PACK_CBUF_GAME and up are the game's uniform buffer slots (bank
  * - O2N_PACK_CBUF_GAME), O2N_PACK_CBUF_OWN is the shader's own constants
- * (the c1 segment of its code: control +0x40..+0x44), bank 0 the driver's.
+ * (the c1 segment of its code: control +0x40..+0x44), bank 0 the driver's,
+ * O2N_PACK_CBUF_PUSH the NVN2 push constants of the stage's group (the
+ * translator maps every push block there, block b from byte b * 0x100).
  * Storage buffer slots in packs written before tools/host/o2n_shpack.py
  * mapped them are the translator's order; O2N_SBUF_NAME corrects them.
  * A storage pair whose slot has O2N_PACK_SBUF_FROM_UBO set reads the
  * game's uniform buffer slot (slot & 15) of the stage instead: Switch 2
  * compute shaders read uniform buffers through global memory, their
  * address from bank 0's uniform table (0x210 + 16 r once translated).
+ * Slots O2N_PACK_SBUF_POOLS, _POOL_LOG, _RAW and _RAW2 are raw global
+ * memory's (an address the shader loaded from memory): the runtime's memory
+ * pool table, its write log and the two windows the table moves addresses
+ * into (nvn_dk.c raw_stage; shaders built before _RAW2 have one).
  *
  * A texture pair whose slot has O2N_PACK_TEX_FROM_IMAGE set takes the game's
  * image slot (slot & 7) instead: the shader queries an image's size with a
@@ -39,9 +45,9 @@
  * texture word alone (a texel fetch), or a combined slot past the pairs'
  * 32. The runtime makes the handle from its copy of the tables. Shaders that
  * index the tables at run time read bank 2 itself: a uniform pair with
- * bank 2 binds the runtime's block of it. Bank 2 is not console-verified:
- * the offsets are the ones the translated shaders read, and match
- * nxnative's notes on the Switch 2 driver.
+ * bank 2 binds the runtime's block of it. The offsets are the ones the
+ * translated shaders read, and match nxnative's notes on the Switch 2
+ * driver.
  *
  * Key: the first 8 bytes of SHA-256 over the shader's control section bytes
  * 0..0x47 (bytes 0x30..0x33 as zero) and its code area (length at control
@@ -64,9 +70,14 @@
 #define O2N_PACK_MAX (1u << 20)
 #define O2N_PACK_TEX_FROM_IMAGE 0x80u
 #define O2N_PACK_SBUF_FROM_UBO 0x40u
+#define O2N_PACK_SBUF_POOLS 0x80u
+#define O2N_PACK_SBUF_POOL_LOG 0x81u
+#define O2N_PACK_SBUF_RAW 0x82u
+#define O2N_PACK_SBUF_RAW2 0x83u
 #define O2N_PACK_CBUF_OWN 1u
 #define O2N_PACK_CBUF_C2 2u
 #define O2N_PACK_CBUF_GAME 3u
+#define O2N_PACK_CBUF_PUSH 24u /* NVN2 push constants (nvn_priv.h RecPush) */
 
 /* Bank 2: one 32-bit handle word every 8 bytes, the second word 0.
    Combined handles (nvnCommandBufferBindTexture) from O2N_PACK_C2_TEX,

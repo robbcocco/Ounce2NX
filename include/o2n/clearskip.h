@@ -1,10 +1,8 @@
 /* Repeated clears, for the NVN replay (nvn_dk.c, gpu_clear_skip).
  *
- * A game may clear the same target twice with nothing drawn in between. One
- * game clears its 2048x2048 depth shadow map once per cascade, the whole
- * surface each time (8 MiB written, about 0.43 ms of GPU time on the
- * console). The second clear changes nothing: the memory already holds
- * those values.
+ * A game may clear the same target twice with nothing drawn in between,
+ * such as a depth shadow map cleared whole once per cascade. The second
+ * clear changes nothing: the memory already holds those values.
  *
  * The replay reports each clear it is about to send, each render-target
  * bind, and every other record. A clear is left out only when all of these

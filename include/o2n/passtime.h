@@ -18,9 +18,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define O2N_PT_SHAPES 128u /* below the runtime's "no entry" mark 0xFF */
-#define O2N_PT_NONE 0u  /* work before the first render-target bind */
+#define O2N_PT_SHAPES 250u /* below the runtime's "no entry" mark 0xFF */
+#define O2N_PT_NONE 0u  /* work before the first render-target bind (of a frame) */
 #define O2N_PT_OTHER 1u /* targets that found no free entry */
+/* Work after the frame ran out of timestamps: the binds after that get none,
+   so it cannot be told apart by targets. Charged to the set bound last, it
+   would make that pass look far more costly than it is. */
+#define O2N_PT_LATE 2u
+#define O2N_PT_FIRST 3u /* the first entry o2n_pt_find hands out */
 #define O2N_PT_PS 8u    /* pixel and vertex shaders tracked per entry */
 #define O2N_PT_VP_BUCKETS 11u /* viewport width shares: 0-9%, ..., 90-99%, 100% or more */
 
@@ -52,12 +57,15 @@ typedef struct {
     bool used;
     uint64_t last; /* the frame it was last bound in */
     /* Since the last report: GPU ticks, binds, draws, compute dispatches,
-       barriers, clears, copies, and the pixel shaders drawn with most (Misra-Gries: each
-       count is at most the true count, and a shader drawn with in more than
-       1/(O2N_PT_PS + 1) of the draws is always listed). */
+       barriers, clears, copies, and the pixel shaders drawn with most
+       (Misra-Gries: each count is at most the true count, and a shader drawn
+       with in more than 1/(O2N_PT_PS + 1) of the draws is always listed). */
     uint64_t ticks, binds, draws, dispatches, barriers, clears, copies;
     uint64_t ps_key[O2N_PT_PS], ps_n[O2N_PT_PS];
     uint64_t vs_key[O2N_PT_PS], vs_n[O2N_PT_PS]; /* the same for vertex shaders */
+    /* The pixel and vertex shader counters the last draw counted with:
+       tried first (most draws repeat the draw before's shaders). */
+    uint8_t ps_hint, vs_hint;
     uint64_t groups; /* compute: workgroups dispatched */
     /* The growth of each GPU counter (O2N_PT_CTR_*), when given. */
     uint64_t ctr[O2N_PT_CTRS];
@@ -68,19 +76,41 @@ typedef struct {
        tenths (O2N_PT_VP_BUCKETS): whether a scaled scene stays at one size
        or moves between sizes. */
     uint32_t vp_hist[O2N_PT_VP_BUCKETS];
+    /* The smallest and largest target size it was bound at (0 none): a pass
+       whose targets the game makes anew at each step of its resolution
+       controller keeps its entry (o2n_pt_find). */
+    uint32_t sz_min_w, sz_min_h, sz_max_w, sz_max_h;
 } O2nPassEnt;
 
 typedef struct {
     O2nPassEnt e[O2N_PT_SHAPES];
+    /* Each used entry's shape hash (0 none): o2n_pt_find looks here first. */
+    uint64_t key[O2N_PT_SHAPES];
 } O2nPassTable;
 
 void o2n_pt_init(O2nPassTable *t);
 
-/* The entry for shape s, bound in frame `frame`. A new shape takes a free
-   entry, else the entry bound longest ago if that was before `keep_after`
-   (its counts so far move to O2N_PT_OTHER), else O2N_PT_OTHER. */
+/* The entry for shape s, bound in frame `frame`. A shape with no entry
+   takes over the entry of the same pass at another size, if there is one:
+   the same formats, number of colour targets and order in the frame, a
+   size within 2% of the same aspect and at most 1.5 times as wide or
+   narrow, not bound in this frame (the closest in width; its size
+   becomes s's).
+   Else it takes a free entry, else the entry bound longest ago if that
+   was before `keep_after` (its counts so far move to the entry of its pass
+   at another size bound last, else to O2N_PT_OTHER), else the entry of the
+   same pass at another size bound in this frame (the closest in width),
+   else O2N_PT_OTHER. */
 uint32_t o2n_pt_find(O2nPassTable *t, const O2nPassShape *s, uint64_t frame,
                      uint64_t keep_after);
+
+/* Each entry last bound before `keep_after` whose pass has an entry at
+   another size bound later goes into that entry (the one bound last): its
+   counts, sizes, viewports and shaders; its own entry becomes free. Before
+   a summary: a pass the game drew at several sizes in the window (a
+   resolution step in the middle of a frame leaves the old size's entry
+   behind) is one line. Returns how many entries went. */
+uint32_t o2n_pt_merge_sizes(O2nPassTable *t, uint64_t keep_after);
 
 /* A draw with pixel shader `key` (0: none) in entry i. */
 void o2n_pt_draw(O2nPassTable *t, uint32_t i, uint64_t key);
@@ -210,11 +240,9 @@ typedef struct {
 uint32_t o2n_dt_by_pass(const O2nDrawTable *t, O2nDrawPassSum out[256], uint64_t *all);
 
 /* A Switch 1 GPU timestamp in nanoseconds. Its counter reports count 614.4
-   ticks a microsecond (ns x 384 / 625; the logs measure 613963 a
-   millisecond against the CPU clock), while NVN 2 titles take report
-   timestamps for nanoseconds: the test title divides them by 10^9
-   (gpu_timestamps, o2n/config.h). Exact for every count whose result fits
-   in 64 bits. */
+   ticks a microsecond (ns x 384 / 625), while NVN 2 titles take report
+   timestamps for nanoseconds (gpu_timestamps, o2n/config.h). Exact for
+   every count whose result fits in 64 bits. */
 static inline uint64_t o2n_gpu_ticks_to_ns(uint64_t t)
 {
     return t / 384u * 625u + t % 384u * 625u / 384u;

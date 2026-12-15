@@ -62,6 +62,9 @@ import time
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import o2n_nso  # noqa: E402
+
 EXE = ".exe" if os.name == "nt" else ""
 # Libraries every Linux system has.
 PLAIN_LIBS = re.compile(r"^(linux-vdso\.so\.1|linux-gate\.so\.1|ld-linux[-\w.]*\.so\.\d|"
@@ -71,71 +74,6 @@ PLAIN_LIBS = re.compile(r"^(linux-vdso\.so\.1|linux-gate\.so\.1|ld-linux[-\w.]*\
 
 def die(msg):
     sys.exit("build-toolkit: " + msg)
-
-
-# The runtime says this when built with the stock uam (app/Makefile builds
-# its upscaler shaders with external/bin/o2n-uam only when that exists).
-STOCK_UAM_TEXT = b"built without Ounce2NX's uam"
-
-
-def lz4_block(src, size):
-    """An LZ4 block, decompressed (the NSO's segments; stdlib only)."""
-    dst = bytearray()
-    i, n = 0, len(src)
-    while i < n:
-        tok = src[i]
-        i += 1
-        lit = tok >> 4
-        if lit == 15:
-            while True:
-                b = src[i]
-                i += 1
-                lit += b
-                if b != 255:
-                    break
-        dst += src[i:i + lit]
-        i += lit
-        if i >= n:
-            break
-        off = src[i] | src[i + 1] << 8
-        i += 2
-        ml = tok & 15
-        if ml == 15:
-            while True:
-                b = src[i]
-                i += 1
-                ml += b
-                if b != 255:
-                    break
-        ml += 4
-        start = len(dst) - off
-        if off <= 0 or start < 0:
-            raise ValueError("bad LZ4 offset")
-        if off >= ml:
-            dst += dst[start:start + ml]
-        else:
-            for k in range(ml):
-                dst.append(dst[start + k])
-    if len(dst) != size:
-        raise ValueError("LZ4 block of the wrong size")
-    return bytes(dst)
-
-
-def nso_segments(path):
-    """The text, ro and data segments of an NSO, decompressed."""
-    with open(path, "rb") as f:
-        d = f.read()
-    if d[:4] != b"NSO0" or len(d) < 0x100:
-        raise ValueError("not an NSO")
-    flags = int.from_bytes(d[0xc:0x10], "little")
-    out = b""
-    for s in range(3):
-        off = int.from_bytes(d[0x10 + 0x10 * s:0x14 + 0x10 * s], "little")
-        size = int.from_bytes(d[0x18 + 0x10 * s:0x1c + 0x10 * s], "little")
-        csize = int.from_bytes(d[0x60 + 4 * s:0x64 + 4 * s], "little")
-        seg = d[off:off + csize]
-        out += lz4_block(seg, size) if flags & (1 << s) else seg
-    return out
 
 
 def system_tag():
@@ -250,8 +188,8 @@ def collect():
 
     need("build/o2n-game.nso", os.path.join(ROOT, "build", "o2n-game.nso"), "make")
     try:
-        stock = STOCK_UAM_TEXT in nso_segments(out[-1][1])
-    except (OSError, ValueError, IndexError) as e:
+        stock = o2n_nso.built_with_stock_uam(out[-1][1])
+    except (OSError, ValueError) as e:
         die("build/o2n-game.nso cannot be read (%s)" % e)
     if stock:
         die("build/o2n-game.nso was built without Ounce2NX's uam, so its present upscalers are "

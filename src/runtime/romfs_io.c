@@ -288,6 +288,7 @@ uint32_t o2n_romfs_file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t add
 static uint32_t file_read(const O2nRomfsHandle *h, uint64_t off, uint64_t addr, uint64_t size,
                           uint64_t *got)
 {
+    off += h->base;
     if (!h->nparts) {
         return o2n_romfs_file_read(h, off, addr, size, got);
     }

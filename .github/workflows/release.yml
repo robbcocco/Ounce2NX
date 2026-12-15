@@ -37,7 +37,7 @@ jobs:
           apt-get install -y --no-install-recommends git make cmake ninja-build patch ca-certificates \
             g++ meson python3-mako bison flex
           need=""
-          for p in deko3d uam; do dkp-pacman -Q "$p" >/dev/null 2>&1 || need="$need $p"; done
+          for p in deko3d uam switch-glm; do dkp-pacman -Q "$p" >/dev/null 2>&1 || need="$need $p"; done
           if [ -n "$need" ]; then dkp-pacman -Sy --noconfirm $need; fi
       - uses: actions/checkout@v7
       - name: Build

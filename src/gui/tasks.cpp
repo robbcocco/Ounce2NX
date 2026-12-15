@@ -119,6 +119,7 @@ void begin(Task& t)
     t.done = t.total = 0;
     t.unit.clear();
     t.text.clear();
+    t.left.clear();
     t.code.clear();
     t.error.clear();
     t.fix.clear();
@@ -146,6 +147,7 @@ void startWith(const std::string& key, const std::vector<std::string>& args,
         t.total = v["total"].num();
         t.unit = v["unit"].str();
         t.text = v["text"].str();
+        t.left = v["left"].str();
         changed(key);
     };
     call.result = [key, epoch](const json::Value& data) {
