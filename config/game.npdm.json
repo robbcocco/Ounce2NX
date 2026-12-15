@@ -6,7 +6,7 @@
   "main_thread_stack_size": "0x00100000",
   "main_thread_priority": 44,
   "default_cpu_id": 0,
-  "system_resource_size": "0x2000000",
+  "system_resource_size": "0x3000000",
   "version": "0x0",
   "address_space_type": 3,
   "is_64_bit": true,
@@ -100,7 +100,7 @@
         "highest_thread_priority": 59,
         "lowest_thread_priority": 24,
         "lowest_cpu_id": 0,
-        "highest_cpu_id": 2
+        "highest_cpu_id": 3
       }
     },
     {

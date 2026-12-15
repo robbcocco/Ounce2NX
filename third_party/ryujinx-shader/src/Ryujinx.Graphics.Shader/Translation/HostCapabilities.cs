@@ -19,6 +19,10 @@ namespace Ryujinx.Graphics.Shader.Translation
         // bindless handle instead; 0 when the host has separate samplers.
         public readonly int BindlessPoolTextures;
         public readonly int BindlessPoolSamplers;
+        // Ounce2NX: IGpuAccessor.QueryHostLoopGuard.
+        public readonly bool LoopGuard;
+        // Ounce2NX: IGpuAccessor.QueryHostGeometryShaderPassthroughPragma.
+        public readonly bool GeometryShaderPassthroughPragma;
 
         public HostCapabilities(
             bool reducedPrecision,
@@ -34,8 +38,12 @@ namespace Ryujinx.Graphics.Shader.Translation
             bool metalImageAtomics,
             bool negatedFloatCompareIsUnordered = false,
             int bindlessPoolTextures = 0,
-            int bindlessPoolSamplers = 0)
+            int bindlessPoolSamplers = 0,
+            bool loopGuard = false,
+            bool geometryShaderPassthroughPragma = false)
         {
+            LoopGuard = loopGuard;
+            GeometryShaderPassthroughPragma = geometryShaderPassthroughPragma;
             BindlessPoolTextures = bindlessPoolTextures;
             BindlessPoolSamplers = bindlessPoolSamplers;
             NegatedFloatCompareIsUnordered = negatedFloatCompareIsUnordered;

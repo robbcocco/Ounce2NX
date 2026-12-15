@@ -27,18 +27,16 @@
 
 # The clocks the runtime asks for in handheld mode, written to game.ini:
 # retail (the default: CPU 1020, GPU 460.8, memory 1331.2 MHz, the fastest
-# a Switch game can ask for), memory_1600 (the same with memory at 1600 MHz;
-# not tested on a console yet) or system (no request: the system's clocks,
-# GPU 307.2 MHz). Docked mode always keeps the system's clocks.
+# a Switch game can ask for; the desktop app's "System Default"), memory_1600
+# (the same with memory at 1600 MHz, not tested on a console yet; "Default
+# RAM 1600") or system (no request: the system's clocks, GPU 307.2 MHz; not
+# offered by the desktop app). Docked mode always keeps the system's clocks.
 # handheld_clocks = retail
 
-# Only for a game whose movies are larger than 1280x720: the re-encoded
-# movies from tools/host/o2n_movies.py (docs/usage.md, "Movies"). Uploaded by
-# push-game and push-movies.
+# Only for a game with movies larger than 1280x720 or faster than 30 fps:
+# those movies re-encoded by tools/host/o2n_movies.py (docs/usage.md,
+# "Movies"; the desktop app makes it). Uploaded by push-game and push-movies.
 # movie_pack = /path/to/movies.pack
 
-# How the desktop app re-encodes the movies: the movies larger than
-# movie_size or faster than movie_fps frames a second (original: every
-# frame rate kept) are re-encoded down to them.
-# movie_size = 1280x720
-# movie_fps = 30
+# movie_size and movie_fps lines of older desktop apps are not read: the app
+# always re-encodes to at most 1280x720 at 30 fps.

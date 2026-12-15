@@ -4,7 +4,7 @@
 
 - Linux x86-64.
 - [devkitPro](https://devkitpro.org/) at `/opt/devkitpro` with devkitA64,
-  libnx, deko3d, uam and switch-tools.
+  libnx, deko3d, uam, switch-glm and switch-tools.
 - `make`, `git`, `patch`, `curl`, `sha256sum`, `python3` (with `venv`), a C
   and C++ compiler, `cmake` and `ninja`.
 - For the shader tools: `meson`, `bison`, `flex`, Python's `mako` module and
@@ -81,6 +81,7 @@ AppImage records it as the repository its source comes from.
 |---|---|
 | `Please set DEVKITPRO` | `source scripts/env.sh` |
 | deko3d or uam not found | install the devkitPro packages `deko3d` and `uam` |
+| `glm/vec2.hpp: No such file or directory` | install the devkitPro package `switch-glm` (a glm installed for the host does not reach the Switch compiler) |
 | `make game` says keys are missing | set `O2N_KEYS` to your keyset |
 | `hacbrewpack not found` | run `scripts/build-hacbrewpack.sh` |
 | The install stays at "checking" | the console lacks signature patches |

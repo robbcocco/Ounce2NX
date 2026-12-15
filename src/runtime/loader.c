@@ -8,10 +8,10 @@
 size_t __nx_heap_size = O2N_LAUNCHER_HEAP;
 /* The launcher's SD card access: 2 fsp-srv sessions, not libnx's 3.
    Atmosphère's ams.mitm takes at most 61 fsp-srv sessions at once for every
-   program it intercepts, and too few were left for hbmenu over the game (see
-   fs_clone in ipc.c). The RomFS reads use the first session directly, as
-   before; the second keeps the shader pack's prefetch reads apart from the
-   runtime's file writes. */
+   program it intercepts, and too few are left for hbmenu over the game (see
+   fs_clone in ipc.c). The RomFS reads use the first session directly. The
+   second keeps the shader pack's prefetch reads apart from the runtime's
+   file writes. */
 u32 __nx_fs_num_sessions = 2;
 
 static Handle g_self;
@@ -35,11 +35,10 @@ static void self_receive_thread(void *arg)
 
 /* A session's slot in the process's session limit comes back when the
    kernel destroys the session, after both of its ends are closed (mesosphere
-   KSession::PostDestroy). Closing our end of a service session does not do
-   that by itself: the service closes its end in its own loop, later. Each
-   try waits 5 ms, up to 1 s in all; 0x10801 is mesosphere's LimitReached.
-   On the console, a start failed at once on the private session right
-   after smExit(), which had no wait (the reconnect had 100 ms). */
+   KSession::PostDestroy). Closing the runtime's end of a service session does
+   not do that by itself: the service closes its end in its own loop, later.
+   So a new session right after smExit() can fail at first. Each try waits
+   5 ms, up to 1 s in all. 0x10801 is mesosphere's LimitReached. */
 #define O2N_SESSION_TRIES 200
 
 /* Reconnect to sm: after o2n_loader_self released it. */

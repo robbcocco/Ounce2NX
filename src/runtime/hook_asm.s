@@ -67,7 +67,9 @@ o2n_game_log_entry:
 // at [sp], [sp, #8], [sp, #16]. Calls o2n_probe_frame(index, regs) with
 // regs[0..30] the game's x0..x30 and regs[31] its sp; returns with every
 // register but x16, x17, x30 (the veneer restores those) and the flags as
-// they were.
+// they were. The vector registers C code may change (q0..q7, q16..q31: the
+// logging's memcpy uses them) are kept too: a probe can sit where the game
+// holds floats in them.
     .global o2n_probe_entry
     .type o2n_probe_entry, %function
     .balign 16
@@ -94,9 +96,35 @@ o2n_probe_entry:
     stp  x0, x1, [sp, #0xf0]
     mrs  x0, nzcv
     stp  x0, x30, [sp, #0x100]
+    sub  sp, sp, #0x180
+    stp  q0, q1, [sp, #0x000]
+    stp  q2, q3, [sp, #0x020]
+    stp  q4, q5, [sp, #0x040]
+    stp  q6, q7, [sp, #0x060]
+    stp  q16, q17, [sp, #0x080]
+    stp  q18, q19, [sp, #0x0a0]
+    stp  q20, q21, [sp, #0x0c0]
+    stp  q22, q23, [sp, #0x0e0]
+    stp  q24, q25, [sp, #0x100]
+    stp  q26, q27, [sp, #0x120]
+    stp  q28, q29, [sp, #0x140]
+    stp  q30, q31, [sp, #0x160]
     mov  w0, w17
-    mov  x1, sp
+    add  x1, sp, #0x180
     bl   o2n_probe_frame
+    ldp  q0, q1, [sp, #0x000]
+    ldp  q2, q3, [sp, #0x020]
+    ldp  q4, q5, [sp, #0x040]
+    ldp  q6, q7, [sp, #0x060]
+    ldp  q16, q17, [sp, #0x080]
+    ldp  q18, q19, [sp, #0x0a0]
+    ldp  q20, q21, [sp, #0x0c0]
+    ldp  q22, q23, [sp, #0x0e0]
+    ldp  q24, q25, [sp, #0x100]
+    ldp  q26, q27, [sp, #0x120]
+    ldp  q28, q29, [sp, #0x140]
+    ldp  q30, q31, [sp, #0x160]
+    add  sp, sp, #0x180
     ldp  x0, x30, [sp, #0x100]
     msr  nzcv, x0
     ldp  x0, x1, [sp, #0x00]

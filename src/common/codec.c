@@ -2,10 +2,47 @@
 
 #include "o2n/util.h"
 
+#include <string.h>
+
 #ifdef __SWITCH__
 #include <switch.h>
 #endif
 
+/* Copies n bytes, 8 at a time while they do not overlap the next 8 (an LZ4
+   match closer than 8 repeats a pattern): fixed-size moves stay inline. */
+#define LZ4_COPY(op, ip, n)                                                    \
+    do {                                                                       \
+        size_t i_ = 0;                                                         \
+        if ((size_t)((op) - (ip)) >= 8) {                                      \
+            for (; i_ + 8 <= (n); i_ += 8) {                                   \
+                uint64_t v_;                                                   \
+                __builtin_memcpy(&v_, (ip) + i_, 8);                           \
+                __builtin_memcpy((op) + i_, &v_, 8);                           \
+            }                                                                  \
+        }                                                                      \
+        for (; i_ < (n); i_++) {                                               \
+            (op)[i_] = (ip)[i_];                                               \
+        }                                                                      \
+    } while (0)
+
+/* n bytes in whole 8-byte moves, so up to 7 bytes past op + n are written
+   (and read past ip + n): only with that room before the buffers' ends, and
+   ip at least 8 bytes behind op when both are in the output. */
+#define LZ4_WILD(op, ip, n)                                                    \
+    do {                                                                       \
+        for (size_t i_ = 0; i_ < (n); i_ += 8) {                               \
+            uint64_t v_;                                                       \
+            __builtin_memcpy(&v_, (ip) + i_, 8);                               \
+            __builtin_memcpy((op) + i_, &v_, 8);                               \
+        }                                                                      \
+    } while (0)
+
+/* Also the lazy heap's chunk decoder (zram.c), which runs in the exception
+   entry: general registers only (the faulting thread's SIMD registers are
+   resumed as they are) and no library calls. */
+#if defined(__aarch64__) && !defined(__clang__)
+__attribute__((target("general-regs-only"), optimize("no-tree-loop-distribute-patterns")))
+#endif
 long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstcap)
 {
     const uint8_t *ip = src;
@@ -29,7 +66,11 @@ long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t 
         if (lit > (size_t)(iend - ip) || lit > (size_t)(oend - op)) {
             return -1;
         }
-        o2n_memcpy(op, ip, lit);
+        if ((size_t)(oend - op) >= lit + 8 && (size_t)(iend - ip) >= lit + 8) {
+            LZ4_WILD(op, ip, lit);
+        } else {
+            LZ4_COPY(op, ip, lit);
+        }
         op += lit;
         ip += lit;
         if (ip >= iend) {
@@ -59,13 +100,124 @@ long o2n_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t 
             return -1;
         }
         const uint8_t *m = op - off;
-        /* Overlapping copies are the RLE case; copy byte by byte. */
-        for (size_t i = 0; i < mlen; i++) {
-            op[i] = m[i];
+        if (off < 8) {
+            /* A pattern of off bytes repeated (runs of zeros: off 1). Its
+               bytes repeat at any multiple of off as well: after the first
+               d - off bytes one at a time, the rest copies from d back, 8
+               bytes at a time (d the first multiple of off from 8 on). */
+            size_t d = off * ((8 + off - 1) / off), pre = d - off;
+            if (pre > mlen) {
+                pre = mlen;
+            }
+            for (size_t i = 0; i < pre; i++) {
+                op[i] = m[i];
+            }
+            m = op + pre - d;
+            if ((size_t)(oend - op) >= mlen + 8) {
+                LZ4_WILD(op + pre, m, mlen - pre);
+            } else {
+                LZ4_COPY(op + pre, m, mlen - pre);
+            }
+        } else if ((size_t)(oend - op) >= mlen + 8) {
+            LZ4_WILD(op, m, mlen);
+        } else {
+            LZ4_COPY(op, m, mlen);
         }
         op += mlen;
     }
     return (long)(op - dst);
+}
+
+/* LZ4 compression of blocks up to 64 KiB (greedy, one hash probe). */
+#define LZ4_MINMATCH 4
+#define LZ4_LASTLITERALS 5 /* a block ends with at least this many literals */
+#define LZ4_MFLIMIT 12     /* no match starts in the last 12 bytes */
+
+static uint8_t *lz4_put_len(uint8_t *op, size_t len)
+{
+    for (; len >= 255; len -= 255) {
+        *op++ = 255;
+    }
+    *op++ = (uint8_t)len;
+    return op;
+}
+
+/* One sequence: nlit literals at lit, then (if mlen) a match of mlen bytes
+   at distance off. NULL if it does not fit before oend. */
+static uint8_t *lz4_put_seq(uint8_t *op, uint8_t *oend, const uint8_t *lit, size_t nlit,
+                            size_t off, size_t mlen)
+{
+    size_t ml = mlen ? mlen - LZ4_MINMATCH : 0;
+    if ((size_t)(oend - op) < 1 + nlit / 255 + 1 + nlit + 2 + ml / 255 + 1) {
+        return NULL;
+    }
+    uint8_t *tok = op++;
+    *tok = (uint8_t)((nlit < 15 ? nlit : 15) << 4);
+    if (nlit >= 15) {
+        op = lz4_put_len(op, nlit - 15);
+    }
+    memcpy(op, lit, nlit);
+    op += nlit;
+    if (mlen) {
+        *op++ = (uint8_t)off;
+        *op++ = (uint8_t)(off >> 8);
+        *tok |= (uint8_t)(ml < 15 ? ml : 15);
+        if (ml >= 15) {
+            op = lz4_put_len(op, ml - 15);
+        }
+    }
+    return op;
+}
+
+size_t o2n_lz4_compress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap, uint16_t *tab)
+{
+    if (n > O2N_LZ4_MAX_IN) {
+        return 0;
+    }
+    uint8_t *op = dst, *oend = dst + cap;
+    size_t ip = 0, anchor = 0;
+    if (n > LZ4_MFLIMIT) {
+        memset(tab, 0, sizeof(uint16_t) << O2N_LZ4_HASH_LOG);
+        size_t limit = n - LZ4_MFLIMIT, mend = n - LZ4_LASTLITERALS;
+        while (ip < limit) {
+            uint32_t seq, rs;
+            memcpy(&seq, src + ip, 4);
+            uint32_t h = (seq * 2654435761u) >> (32 - O2N_LZ4_HASH_LOG);
+            size_t ref = tab[h];
+            tab[h] = (uint16_t)ip;
+            memcpy(&rs, src + ref, 4);
+            if (ref >= ip || rs != seq) {
+                ip += 1 + ((ip - anchor) >> 6); /* faster through data that does not match */
+                continue;
+            }
+            size_t m = ip + LZ4_MINMATCH, r = ref + LZ4_MINMATCH;
+            for (;;) {
+                uint64_t x, y;
+                if (m + 8 > mend) {
+                    while (m < mend && src[m] == src[r]) {
+                        m++;
+                        r++;
+                    }
+                    break;
+                }
+                memcpy(&x, src + m, 8);
+                memcpy(&y, src + r, 8);
+                if (x != y) {
+                    m += (size_t)__builtin_ctzll(x ^ y) >> 3;
+                    break;
+                }
+                m += 8;
+                r += 8;
+            }
+            op = lz4_put_seq(op, oend, src + anchor, ip - anchor, ip - ref, m - ip);
+            if (!op) {
+                return 0;
+            }
+            ip = anchor = m;
+        }
+    }
+    op = lz4_put_seq(op, oend, src + anchor, n - anchor, 0, 0);
+    return op ? (size_t)(op - dst) : 0;
 }
 
 /* --- SHA-256 (FIPS 180-4) ------------------------------------------------ */

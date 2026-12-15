@@ -3,6 +3,7 @@
 #include <borealis.hpp>
 
 #include "desk.hpp"
+#include "paths.hpp"
 
 #include <atomic>
 #include <thread>
@@ -30,9 +31,11 @@ void runPicker(const std::string& title, const std::string& start,
                std::function<std::string()> ask, std::function<void(const std::string&)> done)
 {
     // Without a system file dialog (no zenity, kdialog, ...): the path is
-    // typed instead.
+    // typed instead, and made usable the way the engine does (typedPath:
+    // quotes, ~, a Windows path in WSL).
     if (!pickersAvailable()) {
-        desk::ask(title, "", start, "Choose", done);
+        desk::ask(title, "", start, "Choose",
+                  [done](const std::string& text) { done(typedPath(text)); });
         return;
     }
     // One picker at a time: a second click while one is open does nothing.

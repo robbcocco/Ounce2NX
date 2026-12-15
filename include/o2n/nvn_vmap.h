@@ -45,7 +45,7 @@ bool o2n_vmap_overlaps(const O2nVmapRun *r, uint64_t lo, uint64_t hi);
 uint32_t o2n_vmap_cut(const O2nVmapRun *r, uint64_t lo, uint64_t hi, O2nVmapRun out[2]);
 
 /* The storage class of a texture (nvnTexture(Builder)GetStorageClass) in
-   the Switch 2 driver's form, which games compare (one title sorts its
+   the Switch 2 driver's form, which games compare (a game may sort its
    textures into allocators by class 0x100 / 0x108 / 0x109 / other). The
    driver (read in a Switch 2 SDK) answers 0x100 when the page kind it
    chooses is the device's default kind, and always for buffer and linear
@@ -54,8 +54,7 @@ uint32_t o2n_vmap_cut(const O2nVmapRun *r, uint64_t lo, uint64_t hi, O2nVmapRun 
    here is the driver's answer on a device without compression, which the
    Switch 1 backend is: 0x100 for colour, buffer and linear textures and for
    32-bit float depth (the newer GPUs keep that in generic memory),
-   0x100 | the depth kind for the other depth and stencil formats.
-   Unverified against a Switch 2's answers. */
+   0x100 | the depth kind for the other depth and stencil formats. */
 #define O2N_NVN_CLASS_DEFAULT 0x100u
 uint32_t o2n_nvn_storage_class(uint32_t nvn_format, uint32_t tex_flags, uint32_t target);
 
@@ -79,12 +78,12 @@ uint32_t o2n_vmap_kind(int32_t storage_class, bool *known);
 /* --- buffer addresses that are CPU pointers ------------------------------------
  *
  * The Switch 2's driver maps a memory pool whose memory the game provides at
- * that memory's own address on the GPU as well (read in one title's SDK:
- * pool initialize maps it there, fixed, when its device has a second GPU
- * address space; the pool's GPU address and its mapped pointer are then one
- * value). A game can therefore hand a buffer's mapped pointer
- * (nvnBufferMap) where NVN takes a GPU address, and one title's movie player
- * copies its pictures so. deko3d's GPU address space, as the driver reports
+ * that memory's own address on the GPU as well (in the Switch 2 SDK, pool
+ * initialize maps it there, fixed, when its device has a second GPU address
+ * space; the pool's GPU address and its mapped pointer are then one value).
+ * A game can therefore hand a buffer's mapped pointer (nvnBufferMap) where
+ * NVN takes a GPU address, as a movie player may when it copies its
+ * pictures. deko3d's GPU address space, as the driver reports
  * it, ends at 2^37 and gives pools addresses of its own, so the runtime
  * moves such an address to the pool's GPU address (src/runtime/nvn.c). */
 enum {

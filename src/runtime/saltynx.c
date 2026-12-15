@@ -5,7 +5,7 @@
  * and as it sends the game's commands notes their render target, viewport
  * and scissor sizes for the resolution tables.
  *
- * The boot log says three things, so one run shows what happened:
+ * The boot log shows three things:
  *  - the first word of libnx's svcSetHeapSize. SaltyNX's core patches the
  *    SDK's form of that wrapper (str x0, [sp, #-16]!; svc 1), which is also
  *    libnx's, with a branch to its own heap shift (ldr x4, #8);

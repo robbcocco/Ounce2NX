@@ -66,6 +66,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
             {
                 context.AppendLine("#extension GL_NV_geometry_shader_passthrough : enable");
             }
+            // Ounce2NX: IGpuAccessor.QueryHostGeometryShaderPassthroughPragma (the shader emits no vertices, EmitterContext.PrepareForReturn)
+            else if (context.Definitions.GpPassthrough && context.HostCapabilities.GeometryShaderPassthroughPragma)
+            {
+                context.AppendLine("#pragma o2n_gs_passthrough");
+            }
+
+            // Ounce2NX: a pixel shader whose header writes only some components of a colour target (a G-buffer pass that
+            // leaves a channel to the draws before it): the header's output map, for uam with its Ounce2NX patch to list
+            // the same components. The GPU leaves the others as they are; without the map uam lists all four and the GPU
+            // writes whatever the unwritten registers hold. Other GLSL compilers ignore the line.
+            if (context.Definitions.Stage == ShaderStage.Fragment && HasPartialOmapTarget(context.Definitions.OmapTargets))
+            {
+                context.AppendLine($"#pragma o2n_omap 0x{(uint)context.Definitions.OmapTargets:x8}");
+            }
 
             if (context.HostCapabilities.SupportsViewportMask)
             {
@@ -258,6 +272,22 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
                 AggregateType.Vector4 | AggregateType.U32 => "uvec4",
                 _ => throw new ArgumentException($"Invalid variable type \"{type}\"."),
             };
+        }
+
+        // Ounce2NX: whether a colour target of an output map has some components but not all four.
+        private static bool HasPartialOmapTarget(int omapTargets)
+        {
+            for (int rt = 0; rt < 8; rt++)
+            {
+                int mask = (omapTargets >> (rt * 4)) & 0xf;
+
+                if (mask != 0 && mask != 0xf)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static void DeclareConstantBuffers(CodeGenContext context, IEnumerable<BufferDefinition> buffers)

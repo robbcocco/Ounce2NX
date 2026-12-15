@@ -3,7 +3,7 @@
 #include "o2n/freedrop.h"
 
 #include "o2n/commit.h"
-#include "o2n/commit_boot.h"
+#include "o2n/heapalias.h"
 
 O2nFreeDrop g_o2n_free_drop;
 O2nParkSet g_o2n_park;
@@ -34,7 +34,7 @@ static void drop(const void *allocator, void *p)
             continue;
         }
         bool mapped = o2n_commit_unmapped(c, x, chunk) == 0;
-        if (o2n_commit_drop(c, x, o2n_commit_svc_unmap) == 0 && mapped) {
+        if (o2n_commit_drop(c, x, o2n_heap_unmap) == 0 && mapped) {
             n++;
         }
     }

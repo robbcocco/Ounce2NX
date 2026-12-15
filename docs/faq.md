@@ -8,9 +8,9 @@ calls and services, and the graphics.
 
 ### Which games work?
 
-Those with a profile in [`games/`](../games/): Pokopia and Mario Tennis
-Fever, and Fast Fusion (in progress). Expect frame-rate drops and some
-visual errors. Other games are untested.
+Those with a profile in [`games/`](../games/): Pokopia, Mario Tennis
+Fever, Fast Fusion and Donkey Kong Bananza (experimental, needs
+overclocking).
 
 ### Does it work on stock firmware?
 
