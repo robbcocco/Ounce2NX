@@ -74,7 +74,7 @@ _Static_assert(sizeof(O2nUpUniforms) == 80, "std140 block");
    as FSR 1 expects; the result goes back through its inverse,
    c / (1 - max(r, g, b)), with the max kept below 1 - 1/4096. Each pass
    has a variant of its own for that, built from the same source with
-   O2N_TM defined (app/Makefile), so the byte passes stay as they were:
+   O2N_TM defined (app/Makefile), so the byte passes are unchanged:
    Bilinear + sharpening reads through the tone map and writes through the
    inverse; FSR 1's analysis and EASU read through it into the
    intermediate, and RCAS writes through the inverse from there. The
@@ -131,9 +131,9 @@ void o2n_up_hdr_source(uint16_t *texels);
    (0: passed), the first's index in *first. */
 uint32_t o2n_up_hdr_check(const uint16_t *texels, uint32_t *first);
 
-/* The FXAA check (the runtime FXAA before the scene upscale, scene_fxaa), with the
-   orientation the self-check found: a 16x16 texture, light above an edge
-   that drops a row every three columns (rows 4 to 8) and dark below,
+/* The FXAA check (the runtime FXAA before the scene upscale, scene_fxaa),
+   with the orientation the self-check found: a 16x16 texture, light above
+   an edge that drops a row every three columns (rows 4 to 8) and dark below,
    through the FXAA pass 1:1 into a 16x16 target filled with a marker
    (O2N_UP_TEST_MARKER, or O2N_UP_HDR_MARKER in each half). In RGBA8, and
    for float colour in RGBA16F with the light above 1, through the tone map.

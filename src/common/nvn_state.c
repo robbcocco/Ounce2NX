@@ -530,8 +530,8 @@ static void nvnMultisampleStateSetSampleLocations(NvnMultisampleState *s, int fi
 }
 
 /* The grid the GPU's 16 programmable locations cover: 16 / samples pixels
-   (width first; the orientation for 2 and 8 samples is unverified), one
-   pixel with the grid off. */
+   (width first, also assumed for 2 and 8 samples), one pixel with the grid
+   off. */
 static void nvnMultisampleStateGetSampleLocationsGrid(const NvnMultisampleState *s, int *w, int *h)
 {
     int gw = 1, gh = 1;
@@ -547,71 +547,66 @@ static void nvnMultisampleStateGetSampleLocationsGrid(const NvnMultisampleState 
 
 /* --- polygon state ------------------------------------------------------------------------- */
 
-#define RS_EDIT(stmt)                                                                              \
-    do {                                                                                           \
-        DkRasterizerState r;                                                                       \
-        o2n_memcpy(&r, s, 4);                                                                      \
-        stmt;                                                                                      \
-        o2n_memcpy(s, &r, 4);                                                                      \
-    } while (0)
-
-static DkRasterizerState rs_get(const NvnPolygonState *s)
+/* The Switch 2 driver's layout: bits 0-1 the cull face, 2 the front face,
+   3-4 the polygon mode, 15-18 the polygon offset enables; SetDefaults
+   writes 0x14 (cull none, CCW, fill). A setter changes its field alone, so
+   a game that never calls SetDefaults (Donkey Kong Bananza) leaves the
+   other bits as its memory had them: the replay reads these four fields
+   alone (nvn_dk.c OP_POLYGON). */
+static void ps_set(NvnPolygonState *s, unsigned shift, unsigned bits, int v)
 {
-    DkRasterizerState r;
-    o2n_memcpy(&r, s, 4);
-    return r;
+    uint32_t m = ((1u << bits) - 1u) << shift;
+    s->words[0] = (s->words[0] & ~m) | ((uint32_t)v << shift & m);
+}
+
+static int ps_get(const NvnPolygonState *s, unsigned shift, unsigned bits)
+{
+    return (int)(s->words[0] >> shift & ((1u << bits) - 1u));
 }
 
 static void nvnPolygonStateSetDefaults(NvnPolygonState *s)
 {
-    DkRasterizerState r;
-    dkRasterizerStateDefaults(&r);
-    r.cullMode = DkFace_None;
-    r.frontFace = DkFrontFace_CCW;
-    o2n_memcpy(s, &r, 4);
+    s->words[0] = 0x14;
 }
 
 static void nvnPolygonStateSetCullFace(NvnPolygonState *s, int f)
 {
-    RS_EDIT(r.cullMode = (DkFace)f);
+    ps_set(s, 0, 2, f);
 }
 
 static int nvnPolygonStateGetCullFace(const NvnPolygonState *s)
 {
-    return (int)rs_get(s).cullMode;
+    return ps_get(s, 0, 2);
 }
 
 static void nvnPolygonStateSetFrontFace(NvnPolygonState *s, int f)
 {
-    RS_EDIT(r.frontFace = (DkFrontFace)f);
+    ps_set(s, 2, 1, f);
 }
 
 static int nvnPolygonStateGetFrontFace(const NvnPolygonState *s)
 {
-    return (int)rs_get(s).frontFace;
+    return ps_get(s, 2, 1);
 }
 
 static void nvnPolygonStateSetPolygonMode(NvnPolygonState *s, int m)
 {
-    RS_EDIT({
-        r.polygonModeFront = (DkPolygonMode)m;
-        r.polygonModeBack = (DkPolygonMode)m;
-    });
+    ps_set(s, 3, 2, m);
 }
 
 static int nvnPolygonStateGetPolygonMode(const NvnPolygonState *s)
 {
-    return (int)rs_get(s).polygonModeFront;
+    return ps_get(s, 3, 2);
 }
 
 static void nvnPolygonStateSetPolygonOffsetEnables(NvnPolygonState *s, int e)
 {
-    RS_EDIT(r.depthBiasEnableMask = (uint32_t)e & 7u);
+    ps_set(s, 15, 4, e);
 }
 
 static int nvnPolygonStateGetPolygonOffsetEnables(const NvnPolygonState *s)
 {
-    return (int)rs_get(s).depthBiasEnableMask;
+    return ps_get(s, 15, 4);
 }
 
 /* --- vertex attribute and stream state ----------------------------------------------------- */

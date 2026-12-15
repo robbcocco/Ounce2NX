@@ -6,13 +6,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Places a heap_size heap at the top of the alias region, runs the
-   self-tests (map, a resumed fault with every register checked, the cost of
-   a fault, mapping ahead of an SVC), reserves the range from libnx and
-   switches the gate to it. chunk_shift: log2 of the chunk size. Returns
+/* Places a heap_size heap's memory at the top of the alias region and, with
+   aliased, the game's heap in the code region as code-memory aliases of it
+   (o2n/heapalias.h); runs the self-tests (map, a resumed fault with every
+   register checked, the cost of a fault, mapping ahead of an SVC), reserves
+   the ranges from libnx and switches the gate to it. If the aliases cannot
+   be set up or fail the self-test, the heap is the alias region range
+   itself, as without aliased. chunk_shift: log2 of the chunk size. Returns
    false, with the reason logged, if lazy memory cannot be used; the game
    then gets the real heap. */
-bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift);
+bool o2n_commit_start(uint64_t heap_size, uint32_t chunk_shift, bool aliased);
 
 /* One status line (and, if final, the faulting pcs). Nothing if lazy memory
    is off. */

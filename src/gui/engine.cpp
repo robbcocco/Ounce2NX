@@ -121,7 +121,11 @@ void dispatch(int gen, const Call& call, const json::Value& v)
         return;
     }
     if (t == "hello") {
-        if (v["engine"].str() == "o2n-engine") { // not the download helper's
+        // Not the download helper's, and not one of a checkout used before:
+        // a command of the old checkout that answers after a switch (the
+        // app's own version put in at its first start) would show the old
+        // runtime and protocol again.
+        if (v["engine"].str() == "o2n-engine" && call.repo == g_settings.repo) {
             g_hello = v;
         }
         return;
@@ -180,6 +184,11 @@ void reader(std::shared_ptr<Job> job, std::vector<std::string> argv, EnvList env
         job->finished = true;
         return;
     }
+    if (job->stopAsked) {
+        // Stop came while the program was being started (no process to
+        // end yet then).
+        job->proc.stop();
+    }
     std::string line;
     bool first = true, ended = false, ok = false, refused = false;
     while (job->proc.readLine(line)) {
@@ -224,8 +233,12 @@ void reader(std::shared_ptr<Job> job, std::vector<std::string> argv, EnvList env
     bool asked = job->stopAsked;
     post([gen, call, ended, ok, refused, code, asked] {
         if (!ended && !refused && asked) {
-            // A stop asked for is no failure (the task says it stopped).
+            // A stop asked for is no failure: the task says it stopped
+            // (its error callback marks it so).
             logFor(call, LogLevel::Info, "Stopped.");
+            if (gen == g_generation.load() && call.error) {
+                call.error("stopped", "Stopped.", "");
+            }
         } else if (!ended && !refused) {
             std::string text = "The engine stopped without an answer (exit " +
                                std::to_string(code) + ").";
@@ -396,6 +409,8 @@ void loadSettings()
             g_settings.bestOfTwo = v;
         } else if (k == "fix_pack") {
             g_settings.fixPack = v;
+        } else if (k == "experimental") {
+            g_settings.experimental = v;
         } else if (k == "trusted" && !v.empty()) {
             g_settings.trusted.push_back(v);
         }
@@ -432,8 +447,18 @@ bool saveSettings(std::string* error)
         f << "memory = " << g_settings.memory << "\n";
         f << "best_of_two = " << g_settings.bestOfTwo << "\n";
         f << "fix_pack = " << g_settings.fixPack << "\n";
+        f << "experimental = " << g_settings.experimental << "\n";
         for (const auto& t : g_settings.trusted) {
             f << "trusted = " << t << "\n";
+        }
+        f.close();
+        if (f.fail()) {
+            // A full disk: keep the settings file as it was.
+            fs::remove(tmp, ec);
+            if (error) {
+                *error = "cannot write " + str(tmp);
+            }
+            return false;
         }
     }
     fs::rename(tmp, p, ec);
@@ -582,6 +607,7 @@ int run(const std::vector<std::string>& args, Call call)
 {
     reap();
     std::string engine = enginePath(g_settings.repo);
+    call.repo = g_settings.repo;
     int gen = g_generation.load();
     std::string shown;
     for (const auto& a : args) {
@@ -589,7 +615,8 @@ int run(const std::vector<std::string>& args, Call call)
     }
     // The questions the pages ask on their own show only when they say
     // something; what the user started shows at once.
-    static const char* quiet[] = { "doctor", "games", "state", "job-status", "hello" };
+    static const char* quiet[] = { "doctor", "games", "state", "job-status", "hello",
+                                   "movies-check" };
     bool isQuiet = false;
     for (const char* q : quiet) {
         isQuiet = isQuiet || (!args.empty() && args[0] == q);
@@ -824,6 +851,11 @@ void shutdown()
         }
     }
     g_jobs.clear();
+}
+
+void forgetHello()
+{
+    g_hello = json::Value();
 }
 
 const json::Value& hello()

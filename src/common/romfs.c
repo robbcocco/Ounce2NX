@@ -404,6 +404,110 @@ uint64_t o2n_fnv64(uint64_t h, const void *p, size_t n)
     return h;
 }
 
+/* A path of a packed RomFS: relative, no empty, "." or ".." component. */
+static bool pack_path_ok(const char *p, uint32_t n)
+{
+    if (n == 0 || n >= O2N_ROMFS_PATH_MAX) {
+        return false;
+    }
+    uint32_t start = 0;
+    for (uint32_t i = 0; i <= n; i++) {
+        if (i < n && p[i] == 0) {
+            return false;
+        }
+        if (i == n || p[i] == '/') {
+            uint32_t len = i - start;
+            if (len == 0 || (len == 1 && p[start] == '.') ||
+                (len == 2 && p[start] == '.' && p[start + 1] == '.')) {
+                return false;
+            }
+            start = i + 1;
+        }
+    }
+    return true;
+}
+
+int o2n_romfs_pack_open(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix, char *err,
+                        size_t errsz)
+{
+    o2n_memset(ix, 0, sizeof(*ix));
+    if (len < 0x18 || o2n_memcmp(d, O2N_ROMFS_PACK_MAGIC, 8) != 0) {
+        o2n_snprintf(err, errsz, "not a packed RomFS index (magic)");
+        return -1;
+    }
+    ix->count = o2n_rd32(d + 8);
+    ix->parts = o2n_rd32(d + 12);
+    ix->data_size = o2n_rd64(d + 16);
+    if (ix->count > O2N_ROMFS_PACK_MAX_ENTRIES) {
+        o2n_snprintf(err, errsz, "%u entries, more than %u", ix->count,
+                     O2N_ROMFS_PACK_MAX_ENTRIES);
+        return -1;
+    }
+    if (ix->parts == 0 || ix->parts > O2N_ROMFS_PART_MAX || len < 0x18 + 8ull * ix->parts) {
+        o2n_snprintf(err, errsz, "%u data parts (1 to %u)", ix->parts, O2N_ROMFS_PART_MAX);
+        return -1;
+    }
+    uint64_t sum = 0;
+    for (uint32_t k = 0; k < ix->parts; k++) {
+        ix->sizes[k] = o2n_rd64(d + 0x18 + 8 * k);
+        if (ix->sizes[k] == 0 || ix->sizes[k] >= (1ull << 32) || sum + ix->sizes[k] < sum) {
+            o2n_snprintf(err, errsz, "data part %u of 0x%lx bytes (1 byte to below 4 GiB)", k,
+                         (unsigned long)ix->sizes[k]);
+            return -1;
+        }
+        sum += ix->sizes[k];
+    }
+    if (sum != ix->data_size) {
+        o2n_snprintf(err, errsz, "the data parts add up to 0x%lx bytes, the index says 0x%lx",
+                     (unsigned long)sum, (unsigned long)ix->data_size);
+        return -1;
+    }
+    ix->next = 0x18 + 8 * (size_t)ix->parts;
+    return 0;
+}
+
+int o2n_romfs_pack_next(const uint8_t *d, size_t len, O2nRomfsPackIndex *ix,
+                        O2nRomfsPackItem *it, char *err, size_t errsz)
+{
+    size_t at = (ix->next + 7) & ~(size_t)7;
+    if (ix->taken == ix->count) {
+        if (ix->next != len) {
+            o2n_snprintf(err, errsz, "0x%lx bytes after the last of %u entries",
+                         (unsigned long)(len - (ix->next < len ? ix->next : len)), ix->count);
+            return -1;
+        }
+        return 0;
+    }
+    if (at > len || len - at < 20) {
+        o2n_snprintf(err, errsz, "entry %u is cut short", ix->taken);
+        return -1;
+    }
+    it->offset = o2n_rd64(d + at);
+    it->size = o2n_rd64(d + at + 8);
+    uint32_t flags = (uint32_t)d[at + 16] | (uint32_t)d[at + 17] << 8;
+    it->path_len = (uint32_t)d[at + 18] | (uint32_t)d[at + 19] << 8;
+    it->path = (const char *)d + at + 20;
+    it->dir = (flags & O2N_ROMFS_PACK_DIR) != 0;
+    if (len - at - 20 < it->path_len) {
+        o2n_snprintf(err, errsz, "entry %u is cut short", ix->taken);
+        return -1;
+    }
+    if (flags & ~O2N_ROMFS_PACK_DIR || !pack_path_ok(it->path, it->path_len)) {
+        o2n_snprintf(err, errsz, "entry %u has a bad path or flags", ix->taken);
+        return -1;
+    }
+    if (it->dir ? it->offset || it->size
+                : it->offset > ix->data_size || it->size > ix->data_size - it->offset) {
+        o2n_snprintf(err, errsz, "entry %u: 0x%lx bytes at 0x%lx lie outside the 0x%lx of data",
+                     ix->taken, (unsigned long)it->size, (unsigned long)it->offset,
+                     (unsigned long)ix->data_size);
+        return -1;
+    }
+    ix->next = at + 20 + it->path_len;
+    ix->taken++;
+    return 1;
+}
+
 static int rovl_err(char *err, size_t errsz, const char *what, uint32_t i)
 {
     if (i == UINT32_MAX) {

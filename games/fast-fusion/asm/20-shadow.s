@@ -20,7 +20,7 @@
 // makes the count 0 without collecting the draws, so every map stays
 // cleared and empty. Every reader still finds a map in the lights' lists
 // (the deferred light shadows main+0x3fff4, and main+0x40358, main+0x602a0,
-// main+0x2e7c0), and an empty map should read as lit, as in a scene with no
+// main+0x2e7c0), and an empty map reads as lit, as in a scene with no
 // shadow casters. Every map is made at 64x64 (a few KiB), the menus' 4096
 // maps too.
 //
@@ -29,11 +29,11 @@
 // with shadow maps: it binds G-buffer target 3 and draws one full-screen
 // pass per map (deferred_shadow, main+0x3fff4; the race draws four, depth
 // bounds per cascade) that writes the shadow term into the target's alpha
-// with a Min blend (colour and alpha, factors One; draw dump P6131). Its
-// pixel shader (e4ec7cfa85582eb7) writes a 3x3-tap PCF of shadow compares
-// weighted to 1/144, plus the cube of a cascade-edge fade that is never
-// negative, with the compare reference clamped below 1.0 (min(z, 1) less
-// 9e-5). On a cleared map every compare passes, so each pass writes at
+// with a Min blend (colour and alpha, factors One). Its pixel shader
+// (e4ec7cfa85582eb7) writes a 3x3-tap PCF of shadow compares weighted to
+// 1/144, plus the cube of a cascade-edge fade that is never negative, with
+// the compare reference clamped below 1.0 (min(z, 1) less 9e-5). On a
+// cleared map every compare passes, so each pass writes at
 // least 1.0 and the Min keeps what the G-buffer wrote. Off goes from
 // main+0x3f350 (the start of the map loop; x19, x20, x21, x28 and the list
 // at sp+0x10 are set before it) to main+0x3f574: the end of the function
@@ -42,8 +42,6 @@
 // the shadow reprojection (main+0x3f6ec, when the light asks for it; not in
 // the race), which reads the same target 3 as after passes that change
 // nothing.
-//
-// Unverified on the console.
 //
 // x0 is the map, x1 the info. The init's first word, pacibsp, is a no-op on
 // the Switch 1 and is left out; its matching return is a plain ret here.

@@ -236,6 +236,7 @@ void switchRepo(const std::string& path)
     settings().repo = path;
     saveSettings();
     resetTasks();
+    forgetHello();
     gamesForget();
     refreshDoctor();
     // The games' paths (local.ini) come along from the checkout before.
@@ -288,6 +289,19 @@ void useBundled()
         }
         saveSettings();
         trustCheckout(dir);
+        // Put back where the app's checkout was (its folder had gone): the
+        // same path, so useRepo would change nothing; read it all again.
+        std::string bare = dir, cur = settings().repo;
+        while (bare.size() > 1 && (bare.back() == '/' || bare.back() == '\\')) {
+            bare.pop_back();
+        }
+        while (cur.size() > 1 && (cur.back() == '/' || cur.back() == '\\')) {
+            cur.pop_back();
+        }
+        if (bare == cur) {
+            switchRepo(dir);
+            return;
+        }
         std::string why;
         useRepo(dir, why);
     });

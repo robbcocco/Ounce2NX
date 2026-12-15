@@ -7,20 +7,18 @@
  * the alias region): every page it maps is then taken from the Switch 1's
  * application pool at once, and a page the game never touches costs as much
  * as one it uses. Pools the CPU may not touch (NVN_POOL_CPU_NO_ACCESS) that
- * hold render targets or back virtual pools often stay mostly unused (one
- * title: two heaps of 256 and 128 MiB without a single texture at its title
- * screen).
+ * hold render targets or back virtual pools often stay mostly unused.
  *
  * So the all-zero 64 KiB chunks of such a pool are unmapped when the pool is
  * made (the game's CPU may not touch them while the pool lives), and mapped
  * again, as fresh zero pages, when the GPU needs them (a memory block over
  * them), when the CPU or an SVC touches them, and (without own-memory
- * reclaims) when the pool is finalized. A chunk that is not all zero holds data and stays,
- * except where o2n_gb_drop gives back memory nothing may read again (keyed
- * shader code) and where a reclaim that must find memory gives back the data
- * finalized GPU-only pools left (O2nGbKeep). One bit per chunk of the
- * covered range records what is given back now. Portable; the
- * kernel calls come in ops.
+ * reclaims) when the pool is finalized. A chunk that is not all zero holds
+ * data and stays, except where o2n_gb_drop gives back memory nothing may
+ * read again (keyed shader code) and where a reclaim that must find memory
+ * gives back the data finalized GPU-only pools left (O2nGbKeep). One bit
+ * per chunk of the covered range records what is given back now. Portable
+ *; the kernel calls come in ops.
  *
  * With lazy memory, memory reclaims (src/runtime/reclaim.c) give back
  * all-zero chunks of the rest of the game's own memory the same way
@@ -101,10 +99,10 @@ uint64_t o2n_gb_give(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOp
 
 /* Gives back the whole chunks inside [addr, addr + size) that are not given
    back now, whatever they hold: for memory nothing may read again (shader
-   code the runtime has keyed). A touch then maps a fresh zero chunk. Each run is marked before
-   its unmap, so a touch right after the unmap maps it again; a run whose
-   unmap fails is unmarked and stays. Each chunk given back is noted in
-   `dropped` (if set). Returns the bytes given back. */
+   code the runtime has keyed). A touch then maps a fresh zero chunk. Each
+   run is marked before its unmap, so a touch right after the unmap maps it
+   again; a run whose unmap fails is unmarked and stays. Each chunk given
+   back is noted in `dropped` (if set). Returns the bytes given back. */
 uint64_t o2n_gb_drop(O2nGiveback *g, uint64_t addr, uint64_t size, const O2nGbOps *ops);
 
 /* Bytes of the chunks [addr, addr + size) touches that o2n_gb_drop gave back
@@ -138,8 +136,7 @@ uint64_t o2n_gb_forget(O2nGiveback *g, uint64_t addr, uint64_t size);
 
 /* Finalized pools keep their data. On the console a finalized pool's memory
    keeps its bytes, and a game may make a pool over them again and use them
-   without writing them (one title's effect textures read zero in pools made
-   again over memory whose data had been given back). So the memory of a
+   without writing them. So the memory of a
    finalized pool the CPU could not touch stays as it is, and its whole
    chunks that are not given back are noted here in runs, each with a hash of
    its bytes. Only a reclaim that must find memory gives a run back
@@ -212,11 +209,11 @@ void o2n_gb_keep_forget(O2nGbKeep *k, const O2nGiveback *g, uint64_t addr, uint6
 /* Gives back the noted run e if its bytes are unchanged: checks that it is
    plain memory, makes it read-only, hashes it, marks its chunks given back
    (and lost in k, apart from the dropped ones of o2n_gb_drop_check) and
-   unmaps it, as o2n_gb_reclaim does. O2N_RECLAIM_NOT_ZERO: its bytes changed (writable
-   again); BUSY: not plain memory now, or a chunk of it is given back;
-   FAILED: the unmap failed. The caller keeps every other user away: the
-   game's threads paused, the memory their SVCs hold and every live NVN
-   pool left out. */
+   unmaps it, as o2n_gb_reclaim does. O2N_RECLAIM_NOT_ZERO: its bytes
+   changed (writable again); BUSY: not plain memory now, or a chunk of it is
+   given back; FAILED: the unmap failed. The caller keeps every other user
+   away: the game's threads paused, the memory their SVCs hold and every
+   live NVN pool left out. */
 O2nReclaimResult o2n_gb_reclaim_kept(O2nGbKeep *k, O2nGiveback *g, const O2nGbKept *e,
                                      const O2nReclaimOps *ops, O2nGbHashFn hash);
 

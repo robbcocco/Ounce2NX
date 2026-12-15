@@ -11,8 +11,10 @@ Switch 1 is missing and converts the game's shaders for its GPU.
 - Pokopia
 - Mario Tennis Fever
 - Fast Fusion
+- Donkey Kong Bananza (experimental, needs overclocking)
 
-Other games are untested.
+The desktop app shows experimental games. To hide them, set
+**Settings** > **Experimental** to **Hidden**.
 
 ## What you need
 
@@ -25,7 +27,7 @@ Other games are untested.
   card reader
 - ffmpeg, if you want to re-encode a game's movies
 
-## Getting started
+## Getting started on Linux
 
 1. Download `Ounce2NX-x86_64.AppImage` from [Releases](../../releases) and
    start it:
@@ -37,8 +39,8 @@ Other games are untested.
 
 2. In **Setup**, choose your keys file.
 3. In **Console**, choose how to reach the SD card and test the connection.
-4. In **Games**, open your game (or add one with **New game…**) and follow
-   its steps: choose the dump, build the title, build the shader pack, copy
+4. In **Games**, open your game and follow its steps: choose the dump,
+   build the title, build the shader pack and the movie pack, copy
    everything to the console.
 5. On the Switch, install `/switch/ounce2nx/install/<Name>.nsp` with your
    NSP installer. Then start the game from the home screen.
@@ -55,6 +57,8 @@ Run the AppImage in WSL2 with Ubuntu.
 
 - The window needs the OpenGL drivers:
   `sudo apt install libgl1-mesa-dri`
+- File dialogs need zenity: `sudo apt install zenity`. Without it, you type
+  the path. A Windows path like `D:\switch\prod.keys` works too.
 - Movie re-encoding needs ffmpeg: `sudo apt install ffmpeg`
 - WSL2 gets half of your PC's memory. If a shader pack build runs out of
   memory, give WSL2 more in WSL Settings and restart it with

@@ -2,6 +2,7 @@ using Ryujinx.Graphics.Shader.CodeGen.Glsl.Instructions;
 using Ryujinx.Graphics.Shader.StructuredIr;
 using Ryujinx.Graphics.Shader.Translation;
 using System;
+using System.Collections.Generic;
 
 using static Ryujinx.Graphics.Shader.CodeGen.Glsl.TypeConversion;
 
@@ -77,15 +78,27 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
             return $"{Declarations.GetVarTypeName(context, function.ReturnType)} {funcName ?? function.Name}({string.Join(", ", args)})";
         }
 
+        // Ounce2NX: the rounds a guarded loop may run (HostCapabilities.LoopGuard): far past any loop a game means to run
+        // in one invocation, well short of a GPU kept busy for good.
+        private const int LoopGuardRounds = 1 << 20;
+
         private static void PrintBlock(CodeGenContext context, AstBlock block, bool isMainFunction)
         {
             AstBlockVisitor visitor = new(block);
+            // Ounce2NX: HostCapabilities.LoopGuard: each loop's round counter, innermost last.
+            Stack<int> guards = new();
+            int nextGuard = 0;
 
             visitor.BlockEntered += (sender, e) =>
             {
                 switch (e.Block.Type)
                 {
                     case AstBlockType.DoWhile:
+                        if (context.HostCapabilities.LoopGuard)
+                        {
+                            guards.Push(nextGuard);
+                            context.AppendLine($"uint o2n_rounds{nextGuard++} = 0u;");
+                        }
                         context.AppendLine("do");
                         break;
 
@@ -112,7 +125,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Glsl
             {
                 context.LeaveScope();
 
-                if (e.Block.Type == AstBlockType.DoWhile)
+                if (e.Block.Type == AstBlockType.DoWhile && context.HostCapabilities.LoopGuard)
+                {
+                    context.AppendLine($"while (({GetCondExpr(context, e.Block.Condition)}) && ++o2n_rounds{guards.Pop()} < {LoopGuardRounds}u);");
+                }
+                else if (e.Block.Type == AstBlockType.DoWhile)
                 {
                     context.AppendLine($"while ({GetCondExpr(context, e.Block.Condition)});");
                 }

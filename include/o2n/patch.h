@@ -1,10 +1,10 @@
 #pragma once
 
 /*
- * Word patches from a game's private profile: the per-game changes to game
- * code that the runtime cannot derive, such as a size the Switch 1 cannot
+ * Word patches from a game's profile: the per-game changes to game code
+ * that the runtime cannot derive, such as a size the Switch 1 cannot
  * provide, or a trap on a silent failure path. The values live only in the
- * private profile (pushed to the card's game.ini), never in runtime code.
+ * game profile (pushed to the card's game.ini), never in runtime code.
  *
  * One line per word:
  *   patch = <module>+0x<offset> 0x<old word> 0x<new word> [note]
@@ -25,7 +25,10 @@
  *
  * A module the game loads at run time with nn::ro is "nro<n>" (o2n/nro.h):
  * its patches are checked and applied when it loads, its branch words
- * encoded then. A boot module's patch cannot branch into such a module.
+ * encoded then. A call (bl:) from it beyond a branch's reach (ldr:ro may
+ * place it gigabytes from the cave) goes through a veneer in its patch area
+ * (ldr x16, br x16), only where the patch replaces a call. A boot module's
+ * patch cannot branch into such a module.
  */
 
 #include <stdbool.h>

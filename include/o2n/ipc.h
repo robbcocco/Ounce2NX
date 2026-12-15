@@ -140,16 +140,16 @@ bool o2n_ipc_local(O2nIpcCall *c, void *msg, size_t cap, uint32_t *close_out, ui
    be closed. */
 bool o2n_ipc_release_alias(uint32_t handle);
 
-/* Requests the game sends on its shared fsp-srv session (O2nIpcCall.fs).
-   enter counts one and returns whether another was still in flight, so this
-   one waits in the kernel's queue; leave gets that request's time in
-   microseconds (0 if it did not wait). stats gives the counts and takes the
-   longest wait since the last call. */
 /* The game's open sessions by service, as "name count, ..." in out (clones
    and sessions a command returned count under their service); *total gets
    the number of sessions. */
 void o2n_ipc_session_census(char *out, size_t outsz, uint32_t *total);
 
+/* Requests the game sends on its shared fsp-srv session (O2nIpcCall.fs).
+   enter counts one and returns whether another was still in flight, so this
+   one waits in the kernel's queue; leave gets that request's time in
+   microseconds (0 if it did not wait). stats gives the counts and takes the
+   longest wait since the last call. */
 bool o2n_ipc_fs_enter(void);
 void o2n_ipc_fs_leave(uint32_t waited_us);
 void o2n_ipc_fs_stats(uint64_t *sent, uint64_t *waited, uint32_t *longest_us);
@@ -251,16 +251,22 @@ bool o2n_ipc_find_object(O2nIface iface, uint32_t *handle, uint32_t *object_id);
 /* Writes the handle's name (or "h<hex>") to out. */
 void o2n_ipc_handle_name(uint32_t handle, char *out, size_t outsz);
 
+/* The longest request a game thread sent to a service (a SendSyncRequest
+   not answered in the runtime) since the last call, in CPU ticks, with its
+   session handle and command id; the time goes back to 0. Any thread. */
+void o2n_ipc_frame_longest(uint64_t *ticks, uint32_t *handle, uint32_t *cmd);
+
 /* Call around the real svcSendSyncRequest. msg is the thread's message
  * buffer (TLS or the user buffer); trace_mode is an O2nTraceMode. */
 void o2n_ipc_begin(O2nIpcCall *c, uint32_t handle, const void *msg, size_t cap);
 /* msg holds the reply; o2n_ipc_end may change it (see o2n_ipc_set_language). */
 void o2n_ipc_end(O2nIpcCall *c, uint32_t kernel_rc, void *msg, size_t cap, int trace_mode);
 
-/* Count of distinct (session, object, command) keys and of all calls. */
 /* The kernel's answer to a close request once the server closed the session
    (libnx KernelError_ConnectionClosed, 123): counted as a success. */
 #define O2N_IPC_KERNEL_SESSION_CLOSED 0xf601u
+/* Count of distinct (session, object, command) keys, of all calls and of
+   failures. */
 void o2n_ipc_stats(uint32_t *keys, uint64_t *calls, uint64_t *failures);
 /* Logs how many calls were made since its last call and the three
    (session, object, command) keys that made most of them: what a game that

@@ -6,13 +6,18 @@ void o2n_memcpy(void *dst, const void *src, size_t n)
 {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    if (((uintptr_t)d & 7) == 0 && ((uintptr_t)s & 7) == 0) {
-        while (n >= 8) {
-            *(uint64_t *)(void *)d = *(const uint64_t *)(const void *)s;
-            d += 8;
-            s += 8;
-            n -= 8;
-        }
+    /* 8 bytes a step, aligned or not: the runtime copies only normal memory
+       (cached or uncached), where the CPU takes unaligned loads and stores.
+       Byte by byte, a copy with a pointer not 8-byte aligned (a record field
+       after a 4-byte one, a game's 4-byte array) costs game threads much
+       time. Aligned pointers still copy aligned words. */
+    while (n >= 8) {
+        uint64_t v;
+        __builtin_memcpy(&v, s, 8);
+        __builtin_memcpy(d, &v, 8);
+        d += 8;
+        s += 8;
+        n -= 8;
     }
     while (n--) {
         *d++ = *s++;
@@ -168,7 +173,8 @@ static void out_str(Out *o, const char *s, int maxlen, int width, bool left)
     }
 }
 
-static void out_num(Out *o, uint64_t v, bool neg, unsigned base, bool upper, int width,
+/* sign: '-', '+' or 0 (none). */
+static void out_num(Out *o, uint64_t v, char sign, unsigned base, bool upper, int width,
                     bool zero, bool left)
 {
     char buf[24];
@@ -178,12 +184,12 @@ static void out_num(Out *o, uint64_t v, bool neg, unsigned base, bool upper, int
         buf[n++] = digits[v % base];
         v /= base;
     } while (v);
-    int total = n + (neg ? 1 : 0);
+    int total = n + (sign ? 1 : 0);
     if (!left && !zero) {
         out_pad(o, ' ', width - total);
     }
-    if (neg) {
-        out_ch(o, '-');
+    if (sign) {
+        out_ch(o, sign);
     }
     if (!left && zero) {
         out_pad(o, '0', width - total);
@@ -207,9 +213,12 @@ int o2n_vsnprintf(char *dst, size_t dstsz, const char *fmt, __builtin_va_list ap
         fmt++;
         bool left = false;
         bool zero = false;
+        bool plus = false;
         for (;; fmt++) {
             if (*fmt == '-') {
                 left = true;
+            } else if (*fmt == '+') {
+                plus = true;
             } else if (*fmt == '0') {
                 zero = true;
             } else {
@@ -258,22 +267,22 @@ int o2n_vsnprintf(char *dst, size_t dstsz, const char *fmt, __builtin_va_list ap
         case 'i': {
             int64_t v = lng ? va_arg(ap, int64_t) : va_arg(ap, int);
             uint64_t mag = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
-            out_num(&o, mag, v < 0, 10, false, width, zero, left);
+            out_num(&o, mag, v < 0 ? '-' : plus ? '+' : 0, 10, false, width, zero, left);
             break;
         }
         case 'u':
-            out_num(&o, lng ? va_arg(ap, uint64_t) : va_arg(ap, unsigned), false, 10, false,
+            out_num(&o, lng ? va_arg(ap, uint64_t) : va_arg(ap, unsigned), 0, 10, false,
                     width, zero, left);
             break;
         case 'x':
         case 'X':
-            out_num(&o, lng ? va_arg(ap, uint64_t) : va_arg(ap, unsigned), false, 16,
+            out_num(&o, lng ? va_arg(ap, uint64_t) : va_arg(ap, unsigned), 0, 16,
                     *fmt == 'X', width, zero, left);
             break;
         case 'p':
             out_ch(&o, '0');
             out_ch(&o, 'x');
-            out_num(&o, (uint64_t)(uintptr_t)va_arg(ap, void *), false, 16, false, width, zero,
+            out_num(&o, (uint64_t)(uintptr_t)va_arg(ap, void *), 0, 16, false, width, zero,
                     left);
             break;
         case '%':

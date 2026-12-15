@@ -43,10 +43,6 @@
 //    smooths on the Switch 2 and which shows as dots here, right beside the
 //    track once the distances are scaled. The choices also set the width to
 //    0.001 (the value this code uses for none), so a level switches at once.
-//    (Earlier the choices scaled
-//    every distance another real one followed: the race's scatter
-//    instances carry 50, 100, 200 and 400 (probe at main+0x3c598), so a
-//    model with fewer than four levels ended sooner; rocks have four.)
 //
 // Registers: at main+0x510e4 the copy's memcpy has just returned, so s16,
 // s17 and x30 are free (the code is called with bl and does the replaced
@@ -54,10 +50,7 @@
 // s0 the distance; the code returns to the caller's caller, as the setter
 // would, and uses only registers a call may change (x9-x11, s16, s17).
 //
-// Unverified on the console: whether the race's heavy meshes have more than
-// one level (in draw dump P6131 each heavy mesh shows one index count at
-// every distance), and the game's pixel error there (00-diagnostics.ini
-// probes both). The wording is provisional.
+// 00-diagnostics.ini probes the race's mesh levels and pixel error.
 
 //! base = 0x230
 //! option = lod:game off Level of detail: Game's choice

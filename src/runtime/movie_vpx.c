@@ -28,8 +28,8 @@
  * arena, so the runtime's 64 MiB newlib heap keeps room.
  */
 
-/* libvpx's stack need on this build is not measured: room to spare (nxnative
-   gives its decoder thread 1 MiB). From the newlib heap. */
+/* Room to spare for libvpx (nxnative gives its decoder thread 1 MiB). From
+   the newlib heap. */
 #define WORKER_STACK (1u << 20)
 #define VPX_STACK (512u << 10)
 #define WORKER_PRIO 0x2C /* the game's default thread priority */

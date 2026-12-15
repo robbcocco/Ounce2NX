@@ -132,18 +132,17 @@ static bool vp_run(VpRec *r, uint32_t off, uint32_t n, uint32_t w, uint32_t step
    pool, a virtual pool, its second page of physical memory mapped at its
    start and read by a GPU copy, then unmapped and the first page mapped at
    its second page, and a block-linear texture made in the virtual pool on
-   that page and copied out, with the pools' flags the game's (no CPU
-   access, compressible) and every word of a page its own (page tag | word
-   index: a page kind that moves data shows; on the console generic pages
-   showed a linear page's words moved, run 3). Buffer reads must give the
-   words in order, the texture what the same texture over the same words
-   in the self-test's own pool gives. The verdict decides whether games'
-   virtual pools get GPU page mappings (g_nvn_vp_mode). Then a depth texture
-   on the same page, which gets the pool's depth range and the depth kind
-   there, against the same depth texture in the self-test's pool: *rk_ok
-   decides whether depth textures get their kind (g_nvn_vp_rekind). Last
-   the colour texture is copied out again, which must still read the same
-   (*alias_ok: colour pages keep their kind). */
+   that page and copied out, with the pools' flags the game's (no CPU access,
+   compressible) and every word of a page its own (page tag | word index, so a
+   page kind that moves data shows: generic pages move a linear page's words).
+   Buffer reads must give the words in order, the texture what the same
+   texture over the same words in the self-test's own pool gives. The verdict
+   decides whether games' virtual pools get GPU page mappings (g_nvn_vp_mode).
+   Then a depth texture on the same page, which gets the pool's depth range
+   and the depth kind there, against the same depth texture in the self-test's
+   pool: *rk_ok decides whether depth textures get their kind
+   (g_nvn_vp_rekind). Last the colour texture is copied out again, which must
+   still read the same (*alias_ok: colour pages keep their kind). */
 static bool vpool_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem,
                        const char **step, uint32_t *got, bool *rk_ok, const char **rk_step,
                        uint32_t *rk_got, bool *alias_ok, bool *dsame, uint32_t *dgot)
@@ -312,10 +311,9 @@ static bool vpool_test(void *dev, void *queue, void *sync, void *pool, uint8_t *
        its kind there, and is read out next to the same depth texture in the
        self-test's pool (deko3d gives that one its kind the same way). The
        words differ from the colour texture's (the copy engine reads a depth
-       page through its kind: run 4 got 0x00001000 back), so only the
-       comparison says something; it is reported (*dsame), and the verdict
-       is that the kind change and the copy work: depth on generic pages is
-       sure to fault (run 4: a depth clear did). */
+       page through its kind), so only the comparison says something; it is
+       reported (*dsame), and the verdict is that the kind change and the
+       copy work: depth on generic pages faults. */
     *rk_step = "depth texture";
     nvnTextureBuilderSetFormat(&vtexb, 0x35); /* DEPTH24_STENCIL8 */
     nvnTextureBuilderSetStorage(&vtexb, &vpool, VP_PAGE);
@@ -1059,7 +1057,7 @@ out:
    which is never given back). Level 1 copied out of each must read the
    same: the cut image lies where that level lies in the chain, with its
    tile height. The verdict decides whether games' textures get cut
-   (g_nvn_cut_test). cpu: the same in two pools the CPU may touch, with one
+   (g_nvn_cut_test). cpu: the same in two pools the CPU may touch, with a
    title's flags (CPU and GPU cached, shader code): the bytes are Switch 2
    tiled data there at init, which the runtime converts in each, whole in
    the one and from the cut on in the other (nvn.c raw_init), so level 1
@@ -1229,8 +1227,8 @@ out:
    in a CPU-inaccessible pool is converted at nvnTextureInitialize; when the
    pool is finalized its bytes must read as the game left them (the Switch 2
    order), and a texture in a pool made again over them must read as the
-   same texture in a pool over a fresh copy. One title makes its effect
-   texture pools again over what it left. */
+   same texture in a pool over a fresh copy. A game may make its texture
+   pools again over what it left. */
 #define REMAKE_W 64
 #define REMAKE_BYTES ((REMAKE_W / 4) * (REMAKE_W / 4) * 8)
 static uint32_t remake_word(uint32_t *x)
@@ -1412,14 +1410,33 @@ out:
     return ok;
 }
 
+/* rawinit_test's flat texture data, as the game would write it: fill
+   everywhere but the chunks at +32 (wa) and +64 (wb) of the 128-byte unit at
+   byte unit. */
+static void flat_fill(uint8_t *f, uint32_t n, uint32_t unit, uint32_t fill, uint32_t wa,
+                      uint32_t wb)
+{
+    for (uint32_t i = 0; i < n; i += 4) {
+        uint32_t w = i < unit + 32 || i >= unit + 96 ? fill : i < unit + 64 ? wa : wb;
+        memcpy(f + i, &w, 4);
+    }
+    armDCacheFlush(f, n);
+}
+
 /* Switch 2 tiled data in a CPU-visible pool (nvn.c raw_init, raw_flush): a
    texture (BC1, 64x64, one level) whose storage holds the data at
    nvnTextureInitialize is converted there; the same data written after init
    and flushed is converted at the flush; both must read the same on the GPU.
+   A texture made again over the data converted at the flush must leave it
+   as it is (raw_flush notes it by address).
    A texture made again over the first one's storage (after it is finalized)
    must find the data converted and leave it as it is. A texture with two
    levels over that storage (the first still live) must leave the first
-   level as it is and convert only the bytes past it. */
+   level as it is and convert only the bytes past it. A mostly flat texture
+   whose data is written again (in the Switch 2's order) over storage where
+   it was converted must be converted again (the probes in nvn.c RawMark),
+   whether written before the texture is made or after it and flushed (the
+   way a game may reload a texture from its file). */
 static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t *mem,
                          const char **step, uint32_t *got)
 {
@@ -1520,6 +1537,16 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
         memcpy(got, m + CUT_POOL + 32, 4);
         goto out;
     }
+    *step = "a texture made again over data converted at a flush";
+    nvnTextureFinalize(&tf);
+    have_tf = false;
+    if (!(have_tf = nvnTextureInitialize(&tf, &tb))) {
+        goto out;
+    }
+    if (memcmp(m, m + CUT_POOL, REMAKE_BYTES)) {
+        memcpy(got, m + CUT_POOL + 32, 4);
+        goto out;
+    }
     *step = "a texture made again over converted data";
     nvnTextureFinalize(&ta);
     have_ta = false;
@@ -1568,6 +1595,61 @@ static bool rawinit_test(void *dev, void *queue, void *sync, void *pool, uint8_t
         }
         nvnTextureFinalize(&t2);
         have_t2 = false;
+    }
+    {
+        /* A 256x256 texture over the pool's second half, one colour (both
+           chunks of each 128-byte unit equal: the exchange leaves them) but
+           for one unit that no signature sample reads. Made (converted),
+           finalized, its data written again in the Switch 2's order and made
+           again: converted again. Then made a third time without a write:
+           left as it is. */
+        const uint32_t flat_w = 256, base = CUT_POOL / 2, unit = 1024;
+        const uint32_t fill = 0x6DB6DB6Du, wa = 0x11111111u, wb = 0x22222222u;
+        static const char *const steps[5] = {
+            "a large flat texture converted at nvnTextureInitialize",
+            "its data written again and the texture made again",
+            "the texture made again without a write",
+            "the texture made again before its data is written again",
+            "its data written again after init and flushed"};
+        nvnTextureBuilderSetSize2D(&tb, (int)flat_w, (int)flat_w);
+        size_t fn = nvnTextureBuilderGetStorageSize(&tb);
+        *step = steps[0];
+        if (fn < 16 * 1024 || base + fn > CUT_POOL || (fn & 127)) {
+            *got = (uint32_t)fn;
+            goto out;
+        }
+        uint8_t *f = m + base;
+        for (uint32_t pass = 0; pass < 4; pass++) {
+            *step = steps[pass];
+            if (pass < 2) {
+                flat_fill(f, (uint32_t)fn, unit, fill, wa, wb);
+            }
+            nvnTextureBuilderSetStorage(&tb, &pa, base);
+            if (!(have_t2 = nvnTextureInitialize(&t2, &tb))) {
+                goto out;
+            }
+            uint32_t v;
+            memcpy(&v, f + unit + 32, 4);
+            if (v != wb) {
+                *got = v;
+                goto out;
+            }
+            if (pass == 3) {
+                /* The game's loader: the texture made over the old
+                   (converted) copy, the file's bytes written, a flush. */
+                *step = steps[4];
+                flat_fill(f, (uint32_t)fn, unit, fill, wa, wb);
+                nvnMemoryPoolFlushMappedRange(&pa, base, fn);
+                memcpy(&v, f + unit + 32, 4);
+                if (v != wb) {
+                    *got = v;
+                    goto out;
+                }
+            }
+            nvnTextureFinalize(&t2);
+            have_t2 = false;
+        }
+        nvnTextureBuilderSetSize2D(&tb, REMAKE_W, REMAKE_W);
     }
     *step = "command buffer";
     uint64_t rb = nvnMemoryPoolGetBufferAddress(pool);
@@ -1640,23 +1722,20 @@ out:
    every other byte SLICE_MARK. First the 2D texture's left half is
    cleared red and its right half blue in one list (whether a second clear
    of a list lands on a plain texture). Every slice of the volume is green
-   with its own blue (slice z: z * 0x40). Then slice 3 is cleared alone (named by
-   the region's z), then slice 1's red channel and slice 2 (named by a
-   view's first layer, as Fast Fusion clears its volumes) in one list: slice
-   0 must stay as it was, 1 get red and keep its own green and blue, 2 and 3
+   with its own blue (slice z: z * 0x40). Then slice 3 is cleared alone
+   (named by the region's z), then slice 1's red channel and slice 2 (named
+   by a view's first layer, as games clear volumes) in one list: slice 0
+   must stay as it was, 1 get red and keep its own green and blue, 2 and 3
    turn red. A read that is off is read again after the queue finished and
    100 ms more (late or never). Then slice 1 is copied into the 2D texture,
    slice 3 is blitted into its lower right 4x4, and the 2D texture's upper
    left 4x4 is blitted into the upper left 2x2 of slice 2, each checked
    against the slices as read, so they are tested even when a clear went
-   wrong; every failed step is logged, the first is the verdict. After the
+   wrong; every failed step is logged, the first is the verdict. Last,
+   slice 1 is bound as the render target by a view and cleared green
+   through it (nvn_dk.c rt_bind): only slice 1 may change. After the
    write, the clears and the copies the log says whether any byte outside
-   the two textures changed and where each colour is in the pool's memory.
-   In the three forms before only the first clear of the list
-   landed: slice 2 of slice 2 then 3, slice 1 of 1, 2 then 3, whether the
-   slice was cleared as a render target layer, copied into image to image
-   or through a buffer. Every boot with the test hung where the launcher
-   closes its applet; no write outside the textures was seen. */
+   the two textures changed and where each colour is in the pool's memory. */
 #define SLICE_POOL (1u << 20)
 #define SLICE_TEX (SLICE_POOL / 2)
 #define SLICE_W 8
@@ -1813,9 +1892,12 @@ static bool slice_test(void *dev, void *queue, void *sync, void *pool, uint8_t *
     FN(nvnTextureWriteTexels, void, const void *, const void *, const NvnCopyRegion *,
        const void *);
     FN(nvnTextureReadTexels, void, const void *, const void *, const NvnCopyRegion *, void *);
+    FN(nvnCommandBufferSetRenderTargets, void, void *, int, const void *const *,
+       const void *const *, const void *, const void *);
+    FN(nvnCommandBufferClearColor, void, void *, int, const float *, int);
 
     static Blob poolb, spool, tb, fb, tex, flat, cmd, view;
-    static uint32_t px[SLICE_W * SLICE_W * SLICE_D];
+    static uint32_t px[SLICE_W * SLICE_W * SLICE_D], before[SLICE_W * SLICE_W * SLICE_D];
     /* RGBA8 words: red in the low byte. s1: slice 1's start with red. */
     const uint32_t red = 0xFF0000FFu, s1 = 0xFF40FFFFu;
     uint32_t start[SLICE_D], want[SLICE_D];
@@ -2048,6 +2130,32 @@ static bool slice_test(void *dev, void *queue, void *sync, void *pool, uint8_t *
                        (uint32_t)moved);
         }
     }
+    /* Slice 1 bound as the render target by a view (first layer 1, one
+       layer) and cleared green through it (nvn_dk.c rt_bind: the target's
+       base layer and layer count): slice 1 turns green, the others stay. */
+    *step = "clear of slice 1 bound as a render target";
+    memcpy(before, px, sizeof(before));
+    nvnTextureViewSetLayers(&view, 1, 1);
+    {
+        const void *ct[1] = {&tex}, *cv[1] = {&view};
+        const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+        vp_begin(&r);
+        nvnCommandBufferSetRenderTargets(&cmd, 1, ct, cv, NULL, NULL);
+        nvnCommandBufferClearColor(&cmd, 0, green, 0xF);
+        if (!vp_run(&r, 0, 0, 0, 0, 0, got)) {
+            goto out;
+        }
+    }
+    memset(px, 0, sizeof(px));
+    nvnTextureReadTexels(&tex, NULL, &all, px);
+    for (at = 0; at < SLICE_W * SLICE_W * SLICE_D; at++) {
+        if (px[at] != (at / ss == 1 ? 0xFF00FF00u : before[at])) {
+            SLICE_FAIL(at / ss == 1 ? "slice 1 cleared as a render target"
+                                    : "the other slices left by a render target clear of slice 1",
+                       px[at]);
+            break;
+        }
+    }
 #undef SLICE_FAIL
     if (fail) {
         *step = fail;
@@ -2078,16 +2186,16 @@ out:
    DLSS calls a title makes: an 8x8 picture, its top half red on the left
    and blue on the right, its bottom half the other way round, evaluated by
    a 2x network (method 0) onto a 16x16 output that held green, in RGBA8
-   and in RG11B10F (the format of Fast Fusion's race). GetOptimalSettings
-   must answer 8x8; every output texel must be written (no green left), the
-   outer columns must keep their colours away from the middle rows (so a
-   flipped picture fails), and a column at the seam must hold some of both
-   (the copy is filtered). With Bilinear + sharpening or FSR 1 for the
-   scene (scene_upscale) the runtime's upscaler runs in place of the copy
-   (nvn_dk.c dlss_upscale), with FXAA first under scene_fxaa (it blends the
-   outer columns' texels beside the middle rows by about 5%, a quarter of
-   which reaches the rows checked), and this checks it. In the self-test's pool,
-   where nothing else is by then. */
+   and in RG11B10F. GetOptimalSettings must answer 8x8; every output texel
+   must be written (no green left), the outer columns must keep their
+   colours away from the middle rows (so a flipped picture fails), and a
+   column at the seam must hold some of both (the copy is filtered). With
+   Bilinear + sharpening or FSR 1 for the scene (scene_upscale) the
+   runtime's upscaler runs in place of the copy (nvn_dk.c dlss_upscale),
+   with FXAA first under scene_fxaa (it blends the outer columns' texels
+   beside the middle rows by about 5%, a quarter of which reaches the rows
+   checked), and this checks it. In the self-test's pool, where nothing
+   else is by then. */
 #define DLSS_IN_OFF (128u << 10)
 #define DLSS_OUT_OFF (192u << 10)
 #define DLSS_IN_W 8
@@ -2701,8 +2809,9 @@ static bool run(uint32_t *pixel)
         if (rawinit_test(&dev, &queue, &sync, &pool, mem, &istep, &igot)) {
             O2N_INFO("NVN self-test: Switch 2 tiled data already in a CPU-visible texture at "
                      "init is converted there (it reads as the same data flushed after init; "
-                     "a texture made again over it leaves it as it is, one with more levels "
-                     "converts only its added levels)");
+                     "a texture made again over either leaves it as it is, one with more levels "
+                     "converts only its added levels, and mostly flat data written again "
+                     "is converted again)");
         } else {
             O2N_ERR("NVN self-test: Switch 2 tiled data already in a CPU-visible texture at "
                     "init FAILED at \"%s\" (0x%08x); such textures may show swapped 32-byte "
@@ -2730,7 +2839,8 @@ static bool run(uint32_t *pixel)
             O2N_INFO("NVN self-test: clears, copies and blits of single slices of a 3D "
                      "texture work (slices 1 to 3 of 4 cleared by the region, a view and a "
                      "channel mask; slice 1 copied out, slice 3 blitted out, a blit into "
-                     "slice 2; slice 0 and the memory around the texture kept)");
+                     "slice 2; slice 0 and the memory around the texture kept; slice 1 "
+                     "cleared as a render target)");
         } else {
             O2N_ERR("NVN self-test: clears, copies and blits of single slices of a 3D texture "
                     "FAILED at \"%s\" (0x%08x); a title's volume effects may show wrong slices",
@@ -2745,11 +2855,23 @@ static bool run(uint32_t *pixel)
         if (trc || tc.result) {
             O2N_ERR("NVN self-test: compute shader tests: 0x%x, %u failed", trc, tc.result);
         }
-        /* The GPU cost of draw commands (nvn_bench.c): log lines only. */
+    }
+    if (g_o2n_gfx.diagnostics || o2n_nvn_passthrough_test()) {
+        /* The GPU cost of draw commands (nvn_bench.c): log lines only. With
+           gpu_passthrough_test also without diagnostics. */
         NvnCall bc = {.op = NC_GPU_BENCH};
         uint32_t brc = o2n_gfx_run(o2n_nvn_service, &bc, CSTEST_RPC_MS);
         if (brc || bc.result) {
             O2N_ERR("NVN self-test: GPU bench: 0x%x / 0x%x", brc, bc.result);
+        }
+    } else if (o2n_nvn_gs_fold_wanted()) {
+        /* The geometry shader fold waits for the bench's layer probes: run
+           those alone, or the fold stays off in every boot without
+           Diagnostics. */
+        NvnCall bc = {.op = NC_GPU_BENCH, .a = {1}};
+        uint32_t brc = o2n_gfx_run(o2n_nvn_service, &bc, CSTEST_RPC_MS);
+        if (brc || bc.result) {
+            O2N_ERR("NVN self-test: layer probes: 0x%x / 0x%x", brc, bc.result);
         }
     }
 out:

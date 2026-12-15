@@ -31,6 +31,8 @@ void goTo(Screen s);
 // The Games page goes back to its list (Escape, or Games in the sidebar
 // while a game is open).
 void gamesShowList();
+// The Settings page changed which games the list shows (experimental).
+void gamesChanged();
 // Another checkout: the Games page opens on its list, not the game of the
 // checkout before.
 void gamesForget();

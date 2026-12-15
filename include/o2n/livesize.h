@@ -13,7 +13,8 @@
  * 60 Hz refresh at the rate aimed for, so a frame that fills its budget
  * reads as one refresh). A few frames in a row over the budget step down
  * at once as far as the load says (the GPU time taken to follow the scene's
- * pixels); many frames in a row with time to spare step up by one step.
+ * pixels); more frames in a row with time to spare step up the same way, at
+ * least one step.
  * After a step, the figures of frames presented before the next one are of
  * the old size and wait out. With dynamic resolution off the size stays the
  * render size.
@@ -27,15 +28,17 @@
 #include "o2n/pgate.h"
 
 /* In percent of the budget: a frame over it (O2N_LIVE_OVER_N in a row step
-   down), one with time to spare for a step up (O2N_LIVE_UNDER_N in a row),
-   and the load a step down aims for. One step up adds 7 to 11% of the
-   pixels (32x18 steps from 1280x720 to 416x234), so from under 80% it stays
-   under 95%. */
+   down), one with time to spare for a step up (O2N_LIVE_UNDER_N in a row,
+   half a second at 30 fps), and the load a step aims for, down or up. One
+   step up adds 7 to 11% of the pixels (32x18 steps from 1280x720 to
+   416x234), so the one step a frame just under 80% always gets stays under
+   95%. Steps of one at a time would take seconds to bring the size back
+   after a heavy scene. */
 #define O2N_LIVE_OVER 95u
 #define O2N_LIVE_UNDER 80u
 #define O2N_LIVE_AIM 85u
 #define O2N_LIVE_OVER_N 3u
-#define O2N_LIVE_UNDER_N 30u
+#define O2N_LIVE_UNDER_N 15u
 
 typedef struct {
     uint32_t rw, rh;    /* the render size: the largest */
